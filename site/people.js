@@ -1,6 +1,7 @@
 // Works out who the lifter is, which lift it is and where the set starts and ends, from a quick scan of the clip.
 // No browser code. People are 35-point arrays in pixels, heights grow downward as in the image.
 import {median, turningPoints} from './core.js';
+import {followOne, unlike} from './who.js';
 const NECK = 33, PELVIS = 34, mid = (a, b) => ({x: (a.x + b.x) / 2, y: (a.y + b.y) / 2});
 export const torso = lm => Math.hypot(lm[NECK].x - lm[PELVIS].x, lm[NECK].y - lm[PELVIS].y);
 export const hands = lm => { const a = lm[15], b = lm[16]; return Math.abs(a.v - b.v) > .35 ? (a.v > b.v ? a : b) : mid(a, b); };
@@ -21,14 +22,19 @@ export function reach(lm, x, y) {
 export function bodyAt(people, x, y, far = .35, px = 0) { let best = null, d = Infinity; for (const lm of people) { const q = reach(lm, x, y); if (q > Math.max(far, px / size(lm))) continue; if (q < d || best && q === d && size(lm) < size(best)) { d = q; best = lm; } } return best; }
 // Someone's usual trunk length over a whole track; one bent-over moment says little.
 export const usual = track => median(track.map(q => torso(q.lm)));
-/* Follows one chosen person through the scan, both ways from the moment they were picked. pick: {t, lm}. */
+/* Follows one chosen person through the scan, both ways from the moments they were picked. pick: {t, lm, marks?}.
+   A scanned frame's `all` holds every body found, doubles too; `people` is the tidied list. */
 export function followPerson(frames, pick) {
-  const out = [pick];
-  for (const dir of [1, -1]) {
-    let last = pick; const big = [size(pick.lm)], F = frames.filter(f => dir * (f.t - pick.t) > .01); if (dir < 0) F.reverse();
-    for (const f of F) { const dt = Math.abs(f.t - last.t), L = median(big.slice(-7)); let best = null, cost = Infinity; for (const lm of f.people) { const d = apart(lm, last.lm) / L, s = Math.abs(Math.log(size(lm) / L)); if (d < Math.min(1.4, .45 + .5 * dt) && s < .5 && d + .4 * s < cost) { cost = d + .4 * s; best = lm; } } if (best) { out.push(last = {t: f.t, lm: best}); big.push(size(best)); } } // measured against their usual size, so one bad frame can't throw it off
-  }
+  const marks = pick.marks || [pick], got = followOne(frames.map(f => ({t: f.t, people: f.all || f.people, cam: f.cam})), marks), out = frames.flatMap((f, i) => got[i] ? [{t: f.t, lm: got[i]}] : []);
+  for (const m of marks) if (!out.some(q => Math.abs(q.t - m.t) < .3)) out.push({t: m.t, lm: m.lm});
   return out.sort((a, b) => a.t - b.t);
+}
+// Does anybody else come close to this person between a and b? Then it takes care to keep them apart.
+// need, share: how many of the frames must show it.
+export function hasCompany(frames, track, a, b, need = 3, share = .06) {
+  const near = new Map(track.map(q => [q.t, q.lm])), F = frames.filter(f => f.t > a && f.t < b && near.has(f.t)), L = track.length ? usual(track) : 1; if (!F.length) return false;
+  const close = F.filter(f => { const me = near.get(f.t); return (f.all || f.people).some(q => size(q) > .65 * L && size(q) < 2.2 * L && apart(q, me) > .3 * L && Math.hypot(q[0].x - me[0].x, q[0].y - me[0].y) > .35 * L && Math.hypot((q[NECK].x + q[PELVIS].x - me[NECK].x - me[PELVIS].x) / 2, (q[NECK].y + q[PELVIS].y - me[NECK].y - me[PELVIS].y) / 2) < 2.4 * L); });
+  return close.length >= Math.max(need, share * F.length);
 }
 // Same person from frame to frame.
 export function link(frames) {
@@ -108,7 +114,7 @@ export function findLift(frames, bars, tapped, only) {
   const dist = k => { const q = k.reduce((a, b) => Math.abs(b.t - tapped.t) < Math.abs(a.t - tapped.t) ? b : a).lm; return Math.hypot((q[NECK].x + q[PELVIS].x) / 2 - tapped.x, (q[NECK].y + q[PELVIS].y) / 2 - tapped.y); };
   const pool = tapped?.track ? [tapped.track] : tapped && tracks.length ? [tracks.reduce((a, b) => dist(b) < dist(a) ? b : a)] : tracks;
   for (const b of moves) {
-    if (!b.reps.length || b.range < .7) continue;
+    if (!b.reps.length || b.range < .7 || !b.hands && b.seen < .3 && b.c < .83) continue; // a glimpse of something faintly round is no plate
     // a steel plate keeps its pattern as it moves, a shirt or a chest does not
     const s = 1.8 + 9 * (Math.min(.93, b.c) - .87) + .8 * b.seen + 2 * b.sc + even(b.reps) - (b.range < .6 * median(b.reps.map(r => r.rise)) ? .9 : 0) - 1.1 * Math.min(1.5, b.side / b.range) + .25 * Math.min(2, b.r / 30) + (moves.some(q => twins(b, q)) ? 1 : 0) - (moves.some(q => rimOf(b, q)) ? 1 : 0) - (b.hands ? 1.6 : 0);
     for (const k of b.hands ? pool : [null, ...pool]) { let g = k && grip(k, b); if (tapped?.track && !b.hands && !(g?.hold > 0)) g = beside(k || pool[0], b); if (k && !(g?.hold > 0) || b.hands && (b.range * b.r < .3 * g.L || b.range * b.r > 2.2 * g.L)) continue; const v = s + (k ? g.hold + .6 * (k.at(-1).t - k[0].t) / span : -.2); all.push({v, bar: b, lifter: k, L: g?.L, lift: g?.lift || null, hold: g?.hold ?? 0}); }
@@ -152,7 +158,7 @@ export function pickLifter(people, want) {
     const L = want.L || torso(lm), size = torso(lm) / L, h = [lm[15], lm[16]], bar = want.bar ? Math.min(...h.map(p => Math.hypot(p.x - want.bar.x, p.y - want.bar.y))) / want.r : 0;
     const move = want.prev ? apart(lm, want.prev) / L : 0, plan = want.plan ? apart(lm, want.plan) / L : 0;
     if (size < .35 || size > 2 || move > (want.slack || .75) || plan > 1.1 || bar > (want.plan ? 5 : 3)) continue;
-    const c = move + .6 * plan + .15 * bar + .5 * Math.abs(Math.log(size)); if (c < cost) { cost = c; best = lm; }
+    const c = move + .6 * plan + .15 * bar + .5 * Math.abs(Math.log(size)) + (want.look ? 1.5 * unlike(lm.look, want.look) : 0); if (c < cost) { cost = c; best = lm; }
   }
   return best;
 }

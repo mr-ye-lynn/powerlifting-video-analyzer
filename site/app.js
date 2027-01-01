@@ -1,7 +1,8 @@
 import {LIFTS, analyze, checks, score, gradable, tipFor, calibrate, profile, loadPlates, pctOfMax, heldFor, maxes, live, phaseAt, startOf, moment, indexAt, shift, biggestGap, PHASES} from './core.js';
 import {Gray, PlateTracker, CameraTracker, findPlate, findShape, findNarrow, follow, followCircles} from './track.js';
 import {openFrames, readFrames} from './frames.js';
-import {findLift, closeUps, addPeople, setSpan, expect, cropFor, pickLifter, link, gripsIn, handBars, bodyAt, followPerson, torso, usual} from './people.js';
+import {findLift, closeUps, addPeople, setSpan, expect, cropFor, pickLifter, link, gripsIn, handBars, bodyAt, followPerson, hasCompany, torso, usual} from './people.js';
+import {followOne, looks, steady, typical, unlike} from './who.js';
 import {sampleSet} from './sample.js';
 import {C, FONTS, SIDE, TOP, drawPanel} from './panel.js';
 import {$, el, sv, fmt, plural, nice, NAME, KG, showTip, hideTip} from './dom.js';
@@ -258,9 +259,9 @@ function getModel(on = () => {}) {
 // How many people to look for, and how sure to be (0 to 1). Less sure finds small or half-hidden bodies, and more that aren't there.
 const aim = (runningMode, numPoses, sure = .5) => landmarker.setOptions({runningMode, numPoses, minPoseDetectionConfidence: sure, minPosePresenceConfidence: sure, minTrackingConfidence: sure});
 // Everyone found in a canvas that shows this part of the video, as 33 model points plus neck base and pelvis centre, in cv pixels.
-function bodies(canvas, {x, y, w, h}, still) {
-  const out = still ? landmarker.detect(canvas) : landmarker.detectForVideo(canvas, lmClock += 33);
-  return out.landmarks.map(P => { const lm = P.map(p => ({x: x + p.x * w, y: y + p.y * h, v: p.visibility ?? 1})), m = (a, b) => ({x: (lm[a].x + lm[b].x) / 2, y: (lm[a].y + lm[b].y) / 2, v: Math.min(lm[a].v, lm[b].v)}); lm.push(m(11, 12), m(23, 24)); return lm; });
+function bodies(canvas, {x, y, w, h}, still, colours = still) {
+  let img = null; const out = still ? landmarker.detect(canvas) : landmarker.detectForVideo(canvas, lmClock += 33);
+  return out.landmarks.map(P => { const lm = P.map(p => ({x: x + p.x * w, y: y + p.y * h, v: p.visibility ?? 1})), m = (a, b) => ({x: (lm[a].x + lm[b].x) / 2, y: (lm[a].y + lm[b].y) / 2, v: Math.min(lm[a].v, lm[b].v)}); lm.push(m(11, 12), m(23, 24)); return lm; }).map(lm => { if (!colours) return lm; img ||= canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height); lm.look = looks(img, lm, canvas.width / w, x, y); return lm; });
 }
 
 // ---------- choosing and setting up a video ----------
@@ -300,12 +301,12 @@ async function auto() {
   try {
     say('Looking for the lifter. Meanwhile, set the weight on the bar.');
     try { await getModel(f => { $('prog').value = f * .2; }); await aim('IMAGE', 4); } catch (e) { console.warn(e); bodyOk = false; }
-    sink = await openFrames(clip); const D = vid.duration, fps = Math.min(5, 200 / D), N = D * fps, z = Math.min(1, 400 / Math.max(wc.width, wc.height)), c = document.createElement('canvas'), q = c.getContext('2d', {willReadFrequently: true}), full = {x: 0, y: 0, w: cv.width, h: cv.height};
+    sink = await openFrames(clip); const D = vid.duration, fps = Math.min(5, 200 / D), N = D * fps, z = Math.min(1, 400 / Math.max(wc.width, wc.height)), c = document.createElement('canvas'), q = c.getContext('2d', {willReadFrequently: true}), eye = new CameraTracker(), full = {x: 0, y: 0, w: cv.width, h: cv.height};
     c.width = Math.round(wc.width * z); c.height = Math.round(wc.height * z); const s = {frames: [], shots: [], k: cv.width / c.width, bars: []};
     let i = 0;
     for await (const f of framesOf(0, D, fps)) {
       if (stopRun) throw Error('stopped'); f.draw(wg, wc.width, wc.height); q.drawImage(wc, 0, 0, c.width, c.height);
-      s.fps = fps; s.shots.push({t: f.t, g: Gray.from(q.getImageData(0, 0, c.width, c.height), Uint8Array)}); s.frames.push({t: f.t, people: bodyOk ? bodies(wc, full, true) : []});
+      s.fps = fps; s.shots.push({t: f.t, g: Gray.from(q.getImageData(0, 0, c.width, c.height), Uint8Array)}); const at = eye.step(s.shots.at(-1).g); s.frames.push({t: f.t, people: bodyOk ? bodies(wc, full, true) : [], cam: {x: at.x * s.k, y: at.y * s.k}});
       if (i++ % 3 === 0) { g.drawImage(wc, 0, 0, cv.width, cv.height); $('prog').value = .2 + .5 * i / N; await new Promise(r => setTimeout(r)); }
     }
     if (s.shots.length < 8) throw Error('too short');
@@ -416,17 +417,20 @@ async function tapLifter(x, y) {
   }
   // Keep the bar when the user set it, or when it's already this person's.
   const keep = !scan || picked.mine || !!found?.bar && (found.sure || picked.plate) && !!sameBody(lifterAt(t), hit);
-  picked.person = {t, lm: hit, track: scan ? followPerson(scan.frames, {t, lm: hit}) : [{t, lm: hit}]}; found = withPerson(found); if (!keep) { picked.plate = false; setup.src = 'plate'; setup.twin = null; found = {...found, bar: null, twin: null, sure: false}; } drawSetup(); await settle(keep);
+  // Tapping the same person at another moment adds to what is known of them, which mends a clip where they were mixed up.
+  // If the one tapped now looks less like the earlier tap than whoever was being followed does, this is a change of mind: start over.
+  const then = found?.lifter?.length ? found.lifter.reduce((a, q) => Math.abs(q.t - t) < Math.abs(a.t - t) ? q : a).lm.look : null, mark = {t, lm: hit}, marks = [...(picked.person?.marks || []).filter(m => Math.abs(m.t - t) > .5 && (sameBody(lifterAt(t), hit) || unlike(m.lm.look, hit.look) < unlike(m.lm.look, then) - .03)), mark];
+  picked.person = {t, lm: hit, marks, track: scan ? followPerson(scan.frames, {marks}) : [mark]}; found = withPerson(found); if (!keep) { picked.plate = false; setup.src = 'plate'; setup.twin = null; found = {...found, bar: null, twin: null, sure: false}; } drawSetup(); await settle(keep);
 }
 /* After a tap: watch that person closely through the clip, then work out which bar they hold.
    keep: the bar is already settled. */
 async function settle(keep) {
   const no = ++crowdNo, p = picked.person, here = () => no === crowdNo && setup; let bar = keep && !!found.bar;
-  const a = keep ? tOf('t0') - 1 : 0, b = keep ? tOf('t1') + 1 : vid.duration, F = scan?.frames.filter(q => q.t >= a && q.t <= b) || [], grow = () => { p.track = followPerson(scan.frames, {t: p.t, lm: p.lm}); found = withPerson(found); };
+  const a = keep ? tOf('t0') - 1 : 0, b = keep ? tOf('t1') + 1 : vid.duration, F = scan?.frames.filter(q => q.t >= a && q.t <= b) || [], grow = () => { p.track = followPerson(scan.frames, {marks: p.marks}); found = withPerson(found); };
   if (F.length && (p.track.filter(q => q.t >= a && q.t <= b).length < .7 * F.length || !keep)) await withModel(no, async () => {
-    const box = around(p.lm, .8), m = Math.min(2, 560 / Math.max(box.w, box.h)), c = document.createElement('canvas'), q = c.getContext('2d'); c.width = Math.round(box.w * m); c.height = Math.round(box.h * m); q.setTransform(m, 0, 0, m, -box.x * m, -box.y * m); let n = 0;
-    for await (const s of framesOf(Math.max(0, a), Math.min(vid.duration, b), scan.fps)) { if (!here()) return; s.draw(q, cv.width, cv.height); const f = scan.frames.reduce((u, r) => Math.abs(r.t - s.t) < Math.abs(u.t - s.t) ? r : u); addPeople(f, bodies(c, box, true)); if (n++ % 3 === 0) { say(`Got them. Following them through the clip, ${Math.min(99, Math.round(100 * n / F.length))}%`); await rest(); } }
-  }, 3, .2);
+    const c = document.createElement('canvas'), q = c.getContext('2d', {willReadFrequently: true}); let n = 0;
+    for await (const s of framesOf(Math.max(0, a), Math.min(vid.duration, b), scan.fps)) { if (!here()) return; const box = around(p.track.some(k => Math.abs(k.t - s.t) < .8) ? expect(p.track, s.t) : p.lm, .6), m = Math.min(2, 560 / Math.max(box.w, box.h)); c.width = Math.round(box.w * m); c.height = Math.round(box.h * m); q.setTransform(m, 0, 0, m, -box.x * m, -box.y * m); s.draw(q, cv.width, cv.height); const f = scan.frames.reduce((u, r) => Math.abs(r.t - s.t) < Math.abs(u.t - s.t) ? r : u); const more = bodies(c, box, true); f.all = [...(f.all || f.people), ...more]; addPeople(f, more); if (n++ % 3 === 0) { say(`Got them. Following them through the clip, ${Math.min(99, Math.round(100 * n / F.length))}%`); await rest(); } }
+  }, 5, .15);
   if (!here()) return; if (scan) grow();
   if (!keep) {
     say('Got them. Finding their bar…'); await rest(); let f = findLift(scan.frames, scan.bars, p); const ok = f => f?.lifter && f.sure;
@@ -458,7 +462,9 @@ function region(a, b, s) {
 }
 // The space around one body, with this many trunk lengths to spare.
 const around = (lm, pad) => { const z = cropFor(lm, cv.width, cv.height), e = pad * Math.max(torso(lm), .3 * z.h), x = Math.max(0, z.x - e), y = Math.max(0, z.y - e); return {x, y, w: Math.min(cv.width, z.x + z.w + e) - x, h: Math.min(cv.height, z.y + z.h + e) - y}; };
-async function track() {
+// Where the bar is when it's followed by the hands.
+const handsOf = lm => { const q = lm ? [15, 16].map(j => lm[j]).filter(p => p.v > .3) : []; return q.length ? {x: q.reduce((z, p) => z + p.x, 0) / q.length, y: q.reduce((z, p) => z + p.y, 0) / q.length, c: 1} : null; };
+async function track(all) {
   clearTimeout(tmr); guessNo++; const s = lastSetup = {...setup}, a = tOf('t0'), b = tOf('t1'), k = cv.width / wc.width; stopRun = false; busy = true; setup = null; res = null; mode('busy'); $('prog').value = 0;
   const job = {W: cv.width, H: cv.height, plateR: s.twin ? (s.r + s.twin.r) / 2 : s.r, k: s.src === 'hands' ? 1 : s.k, by: s.src === 'hands' ? 'height' : 'plate', frames: [], start: a, end: b}, back = () => { raw = null; busy = false; setup = s; mode('setup'); };
   let bodyOk = true;
@@ -466,9 +472,25 @@ async function track() {
     say('Loading the body model…'); 
     try { await getModel(f => { $('prog').value = f; say(`Loading the body model, ${Math.round(f * 100)}%`); }); } catch (e) { console.warn(e); bodyOk = false; if (s.src === 'hands') throw Error('The body model didn’t load, and following the hands needs it. Check the connection, or choose Near plate.'); }
     const lifter = found?.lifter, mine = picked.person, rc = document.createElement('canvas'), rg = rc.getContext('2d'); let R, rs; const look = q => { R = q; rs = Math.min(mine ? 2 : 1, 720 / Math.max(R.w, R.h)); rc.width = Math.round(R.w * rs); rc.height = Math.round(R.h * rs); }; const R0 = region(a, b, s); look(R0);
-    let people = !mine && found?.others?.length ? 3 : 1, lostFor = 0; if (bodyOk) await aim('VIDEO', people, mine ? .3 : .5);
+    // Someone tapped, or with others close by: everyone is looked for in every frame and told apart afterwards. A lone lifter is followed more simply.
+    const home = lifter?.length ? usual(lifter) : 1, at = t => lifter?.some(q => Math.abs(q.t - t) < .8) ? expect(lifter, t) : null;
+    // A window that moves with the lifter, big enough for them and whoever is holding on to them.
+    const spot = (lm, tight) => {
+      const P = lm.filter(p => p.v > .4 && p.x > 0 && p.y > 0 && p.x < cv.width && p.y < cv.height), q = P.length > 7 ? P : lm, mid = (lm[33].x + lm[34].x) / 2, top = Math.min(lm[0].y, lm[33].y, lm[34].y), xs = q.map(p => p.x), h = home;
+      const x0 = Math.max(0, tight ? mid - .85 * h : Math.min(mid - h, Math.min(...xs) - .2 * h)), x1 = Math.min(cv.width, tight ? mid + .85 * h : Math.max(mid + h, Math.max(...xs) + .2 * h)), y0 = Math.max(0, top - (tight ? .3 : .5) * h), y1 = Math.min(cv.height, Math.max(y0 + (tight ? 1.5 : 2.2) * h, tight ? 0 : Math.max(...q.map(p => p.y)) + .25 * h)); return {x: x0, y: y0, w: Math.max(40, x1 - x0), h: Math.max(40, y1 - y0)};
+    };
+    const aimAt = z => { R = z; rs = Math.min(2, 512 / Math.max(R.w, R.h)); rc.width = Math.round(R.w * rs); rc.height = Math.round(R.h * rs); }, view = shot => { rg.setTransform(rs, 0, 0, rs, -R.x * rs, -R.y * rs); shot.draw(rg, cv.width, cv.height); };
+    let crew = bodyOk && !!lifter?.length && (!!mine || hasCompany(scan?.frames || [], lifter, a - .5, b + .5));
+    if (bodyOk && lifter?.length && !crew) { // the quick scan can miss a spotter, so look closer at a few moments
+      await aim('IMAGE', 5, .15); const P = [], K = []; say('Checking who else is in the picture…'); await rest();
+      for await (const shot of framesOf(a, b, Math.min(3, 15 / (b - a)))) { if (stopRun) break; const me = at(shot.t); if (!me) continue; aimAt(around(me, .5)); view(shot); const people = bodies(rc, R, true); P.push({t: shot.t, people}); K.push({t: shot.t, lm: me}); await rest(); }
+      crew = hasCompany(P, K, a - 1, b + 1, 2);
+    }
+    look(R0);
+    const mylook = crew ? typical([...(mine?.marks || []).map(m => m.lm.look), ...lifter.map(q => q.lm.look)]) : null, seen = [], eye = crew ? new CameraTracker() : null;
+    let people = !mine && found?.others?.length ? 3 : 1, lostFor = 0; if (bodyOk) await (crew ? aim('IMAGE', 5, .15) : aim('VIDEO', people, mine ? .3 : .5));
     raw = job; await seek(a); let tr = null, tr2 = null, off = [0, 0], cam = S.steady ? new CameraTracker() : null, last = -1, body = mine ? {t: mine.t, lm: mine.lm} : null; const N = Math.max(1, Math.floor((b - a) * S.fps)), w0 = performance.now();
-    let i = -1;
+    let i = -1, pan = null, vain = 0; const there = (A, me) => A.some(q => Math.hypot(q[33].x - me[33].x, q[33].y - me[33].y) < .3 * home && Math.hypot(q[0].x - me[0].x, q[0].y - me[0].y) < .35 * home);
     for await (const shot of framesOf(a, b, S.fps)) {
       i++; if (stopRun) { back(); await atStart(); say('Stopped.'); return; }
       const t = shot.t; if (t <= last + 1e-4) continue; shot.draw(wg, wc.width, wc.height); const gr = Gray.from(wg.getImageData(0, 0, wc.width, wc.height));
@@ -482,21 +504,52 @@ async function track() {
           const [z, d] = p.c ? [p, 1] : [q, -1]; f.bar = {x: (z.x + d * off[0]) * k, y: (z.y + d * off[1]) * k, c: p.c && q.c ? Math.min(p.c, q.c) : z.c};
         }
       }
+      if (eye) { const c = eye.step(gr); pan = {x: c.x * k, y: c.y * k}; }
       if (cam) { const q = f.bar || {x: s.x, y: s.y}, c = cam.step(gr, {x: s.twin ? tr.x : q.x / k, y: s.twin ? tr.y : q.y / k, r: s.r / k}); f.cam = {x: c.x * k, y: c.y * k}; }
-      if (bodyOk && (i % Math.max(1, Math.round(S.fps / 15)) === 0 || s.src === 'hands')) {
-        rg.setTransform(rs, 0, 0, rs, -R.x * rs, -R.y * rs); shot.draw(rg, cv.width, cv.height); const all = bodies(rc, R);
+      if (bodyOk && (i % Math.max(1, Math.round(S.fps / (crew ? 10 : 15))) === 0 || s.src === 'hands' && !crew)) {
         // Whoever was tapped is followed by where they are, wherever the bar is. Otherwise being near the bar counts too.
-        const gone = body ? Math.abs(t - body.t) : 9, plan = lifter && (!mine || lifter.some(q => Math.abs(q.t - t) < .8)) ? expect(lifter, t) : null;
-        f.lm = pickLifter(all, {L: found?.L, prev: body && (gone < .4 || mine && !plan) ? body.lm : null, slack: mine ? Math.min(1.4, .75 + .5 * gone) : .75, plan, bar: !mine && f.bar?.c && !s.twin ? f.bar : null, r: s.r});
-        if (f.lm) { body = {t, lm: f.lm}; if (mine && people > 1 && lostFor) { people = 1; await aim('VIDEO', 1, .3); } lostFor = 0; } else { lostFor++; if (lostFor === 6 && people < 3) { people = 3; await aim('VIDEO', 3, mine ? .3 : .5); } if (mine && lostFor % 8 === 0) look([{x: 0, y: 0, w: cv.width, h: cv.height}, around(body.lm, .5), around(body.lm, 1.2), R0][lostFor / 8 % 4]); } // lost: look again where they last were
+        const gone = body ? Math.abs(t - body.t) : 9, plan = lifter && (!(mine || crew) || lifter.some(q => Math.abs(q.t - t) < .8)) ? expect(lifter, t) : null;
+        if (crew && (plan || body)) aimAt(spot(plan || body.lm));
+        view(shot); const all = bodies(rc, R, crew);
+        if (crew && plan && !there(all, plan) && (vain < 5 || i % 7 === 0)) { aimAt(spot(plan, true)); view(shot); const more = bodies(rc, R, true); all.push(...more); vain = there(more, plan) ? 0 : vain + 1; } // not where they should be: look again, closer
+        if (crew) seen.push({t, people: all, cam: pan, bar: s.src !== 'hands' && f.bar?.c > .6 ? f.bar : null, f});
+        f.lm = pickLifter(all, {L: found?.L, prev: body && (gone < .4 || mine && !plan) ? body.lm : null, look: mylook, slack: mine ? Math.min(1.4, .75 + .5 * gone) : .75, plan, bar: !mine && f.bar?.c && !s.twin ? f.bar : null, r: s.r});
+        if (crew) { if (f.lm) body = {t, lm: f.lm}; } else if (f.lm) { body = {t, lm: f.lm}; if (mine && people > 1 && lostFor) { people = 1; await aim('VIDEO', 1, .3); } lostFor = 0; } else { lostFor++; if (lostFor === 6 && people < 3) { people = 3; await aim('VIDEO', 3, mine ? .3 : .5); } if (mine && lostFor % 8 === 0) look([{x: 0, y: 0, w: cv.width, h: cv.height}, around(body.lm, .5), around(body.lm, 1.2), R0][lostFor / 8 % 4]); } // lost: look again where they last were
       }
-      if (s.src === 'hands' && f.lm) { const q = [15, 16].map(j => f.lm[j]).filter(p => p.v > .3); if (q.length) f.bar = {x: q.reduce((z, p) => z + p.x, 0) / q.length, y: q.reduce((z, p) => z + p.y, 0) / q.length, c: 1}; }
+      if (s.src === 'hands' && f.lm) f.bar = handsOf(f.lm);
       job.frames.push(f);
       if (i % 3 === 0) { vt = t; shot.draw(g, cv.width, cv.height); overlay(t); if (f.bar) { g.strokeStyle = f.bar.c ? '#ffd23e' : '#ff5f69'; g.lineWidth = 3; g.beginPath(); for (const e of f.ends || [{...f.bar, r: s.src === 'hands' ? 14 : s.r, k: s.src === 'hands' || s.twin ? 1 : s.k}]) { g.moveTo(e.x + e.r * e.k, e.y); g.ellipse(e.x, e.y, e.r * e.k, e.r, 0, 0, 7); } g.stroke(); }
         $('prog').value = i / N; const left = (performance.now() - w0) / (i + 1) * (N - i) / 1000; say(i < 15 ? 'Tracking the bar and body…' : `Tracking the bar and body, about ${left < 60 ? Math.ceil(left) + ' s' : Math.ceil(left / 60) + ' min'} left. Keep this tab open.`); await new Promise(r => setTimeout(r)); }
     }
-    await seek(last); fillBodies(job.frames); const saw = job.frames.filter(f => f.lm).length / Math.max(1, job.frames.length); busy = false; rep = 0; pair = null; recompute();
-    if (res.error) { const m = res.error; back(); await atStart(); say(m, true); return; }
+    await seek(last);
+    if (crew && seen.length) { // the whole set is known now: settle who is who
+      say('Telling the lifter from the people around them…'); await rest(); const inSet = lifter.filter(m => m.t > seen[0].t - .2 && m.t < last + .2), L = (inSet.length ? inSet : [...lifter]).sort((p, q) => unlike(p.lm.look, mylook) - unlike(q.lm.look, mylook));
+      // The tap may be outside the set. The quick scan links that moment to the set.
+      const own = mine?.marks || [], t0 = Math.min(...own.map(m => m.t)) - .3, t1 = Math.max(...own.map(m => m.t)) + .3, F = scan?.frames || [], shift = (i, c) => ({x: F[i].cam.x - c.x, y: F[i].cam.y - c.y});
+      const closest = t => F.reduce((m, q, i) => Math.abs(q.t - t) < Math.abs(F[m].t - t) ? i : m, 0), d = F[0]?.cam ? shift(closest(seen[0].t), seen[0].cam) : {x: 0, y: 0}, e = F[0]?.cam ? shift(closest(last), seen.at(-1).cam) : d;
+      const ctx = (lo, hi, o) => F.filter(q => q.t > lo && q.t < hi).map(q => ({t: q.t, people: q.all || q.people, cam: {x: q.cam.x - o.x, y: q.cam.y - o.y}})), before = ctx(t0, seen[0].t - .05, d);
+      const after = ctx(last + .05, t1, e), sort = () => followOne([...before, ...seen, ...after], own.length ? own : L.slice(0, 1)).slice(before.length, before.length + seen.length); let who = sort();
+      if (who.filter(Boolean).length < .6 * seen.length) { // badly hidden, by the plate say: see what steady tracking from frame to frame makes of them
+        await aim('VIDEO', 1, .3); look(R0); const byTime = new Map(seen.map(q => [q.t, q])), all = new Map(job.frames.map(f => [f.vt, f])); let n = -1, miss = 0, near = seen[0], kept = mine || {t: L[0].t, lm: L[0].lm};
+        for await (const shot of framesOf(a, b, S.fps)) {
+          n++; if (stopRun) break; if (n % Math.max(1, Math.round(S.fps / 15)) || !all.has(shot.t)) continue; view(shot); const gone = Math.abs(shot.t - kept.t), plan = at(shot.t), lm = pickLifter(bodies(rc, R, false, true), {L: found?.L, prev: gone < .4 || !plan ? kept.lm : null, slack: Math.min(1.4, .75 + .5 * gone), plan, bar: null, r: s.r}); near = byTime.get(shot.t) || near;
+          if (lm) { miss = 0; kept = {t: shot.t, lm}; if (byTime.has(shot.t)) { near.people.push(lm); near.solo = lm; } else seen.push({t: shot.t, solo: lm, people: [lm], cam: near.cam, bar: near.bar, f: all.get(shot.t)}); } else if (++miss % 8 === 0) look([{x: 0, y: 0, w: cv.width, h: cv.height}, around(kept.lm, .5), around(kept.lm, 1.2), R0][(miss / 8 - 1) % 4]);
+          if (n % 6 === 0) { $('prog').value = n / N; say('The lifter is often hidden here. Taking a second look…'); await rest(); }
+        }
+        if (stopRun) { back(); await atStart(); say('Stopped.'); return; }
+        seen.sort((p, q) => p.t - q.t); who = sort();
+        if (!hasCompany(scan?.frames || [], lifter, a - .5, b + .5, 3, .2)) who = seen.map((q, n) => q.solo || who[n]); // nobody to mix them up with
+      }
+      const ok = seen.filter((q, n) => who[n]), put = steady(ok.map(q => ({t: q.t, lm: who[seen.indexOf(q)]})));
+      for (const q of seen) q.f.lm = null; ok.forEach((q, n) => { q.f.lm = put[n].lm; });
+    }
+    fillBodies(job.frames); if (crew && s.src === 'hands') for (const f of job.frames) f.bar = handsOf(f.lm); const saw = job.frames.filter(f => f.lm).length / Math.max(1, job.frames.length); busy = false; rep = 0; pair = null; recompute();
+    if (res.error) {
+      const m = res.error; back(); await atStart();
+      // The set was marked out from a quick look at the hands. Before giving up, try all of the clip.
+      if (s.src === 'hands' && !picked.trim && !all && vid.duration < 60 && (a > 1 || b < vid.duration - 1)) { $('t0').value = 0; $('t1').value = 1000; return track(true); }
+      say(m, true); return;
+    }
     mode('results'); say(bodyOk ? `Done: ${NAME[S.lift].toLowerCase()}, ${plural(res.reps.length, 'rep')} at ${S.load} ${S.unit}. Change the weight below if that isn’t right.${saw >= .7 ? '' : saw ? ` The lifter’s body was only visible for ${Math.round(saw * 100)}% of the set, so angles are missing in places.` : ' The lifter’s body wasn’t found. Choose Fix the tracking, then tap them.'}` : 'Done, but the body model didn’t load, so there is no body position analysis.', !bodyOk);
     await pick(0, false); await autosave();
   } catch (e) { console.error(e); back(); await atStart(); say(e.message || 'Tracking stopped with an error.', true); }
