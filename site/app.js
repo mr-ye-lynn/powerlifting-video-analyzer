@@ -1,35 +1,47 @@
-import {LIFTS, analyze, checks, calibrate, profile, loadPlates, pctOfMax, pauseKind} from './core.js';
+import {LIFTS, analyze, checks, score, gradable, tipFor, calibrate, profile, loadPlates, pctOfMax, heldFor, maxes, live, phaseAt, startOf, moment, indexAt, shift, biggestGap, PHASES} from './core.js';
 import {Gray, PlateTracker, CameraTracker, findPlate} from './track.js';
 import {sampleSet} from './sample.js';
+import {C, FONTS, SIDE, TOP, drawPanel} from './panel.js';
 const $ = i => document.getElementById(i), NS = 'http://www.w3.org/2000/svg', KG = 0.45359237;
 const el = (t, a = {}, ...kids) => { const e = document.createElement(t); for (const k in a) k === 'text' ? e.textContent = a[k] : k.startsWith('on') ? e.addEventListener(k.slice(2), a[k]) : e.setAttribute(k, a[k]); e.append(...kids); return e; };
 const sv = (p, t, a = {}, text) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); if (text != null) e.textContent = text; p.append(e); return e; };
 const fmt = (v, d = 2) => v == null || !isFinite(v) ? '–' : v.toFixed(d);
 
-// ---------- settings ----------
-const S = {lift: 'squat', unit: 'kg', load: 160, pauseT: 0.8, barW: 20, collars: true, plateMm: 450, slow: 1, fps: 30, src: 'plate', model: 'full', crowd: false, steady: true};
+const S = {lift: 'squat', unit: 'kg', load: 160, paused: false, count: 1, barW: 20, collars: true, plateMm: 450, slow: 1, fps: 30, src: 'plate', model: 'full', crowd: false, steady: true};
 const mySet = {}; // what the person last typed, kept apart from the sample's numbers
-try { Object.assign(mySet, JSON.parse(localStorage.getItem('lift-settings') || '{}')); } catch {}
+try { const q = JSON.parse(localStorage.getItem('lift-settings') || '{}'); for (const k in q) if (k in S) mySet[k] = q[k]; } catch {}
 const keep = () => { if (isSample) return; Object.assign(mySet, S); try { localStorage.setItem('lift-settings', JSON.stringify(S)); } catch {} };
-let isSample = true, raw = sampleSet(), res = null, rep = 0, vt = 0, playing = false, stopAt = null, setup = null, busy = false, url = null, sets = [], saved = false;
-const vid = $('vid'), cv = $('cv'), g = cv.getContext('2d');
-const fitCanvas = (w, h) => { cv.width = w; cv.height = h; cv.style.width = `min(100%, ${(68 * w / h).toFixed(2)}vh)`; };
+let isSample = true, raw = sampleSet(), res = null, rep = 0, vt = 0, playing = false, stopAt = null, setup = null, busy = false, url = null, clip = null, tab = 'score', sets = [], saved = false;
+const vid = $('vid'), cv = $('cv'), screen = cv.getContext('2d'), pc = $('panel');
+let g = screen; // what the drawing functions below draw on
+const onto = (ctx, fn) => { const was = g; g = ctx; try { fn(); } finally { g = was; } };
+const fitCanvas = (w, h) => { cv.width = w; cv.height = h; cv.style.width = `min(100%, ${(74 * w / h).toFixed(2)}vh)`; };
 const say = (t, bad) => { $('status').textContent = t; $('status').className = bad ? 'bad' : ''; };
+const step = () => S.unit === 'kg' ? 2.5 : 5, NAME = {squat: 'Squat', bench: 'Bench press', deadlift: 'Deadlift'};
 
 function showSettings() {
-  for (const id of ['lift', 'unit']) for (const b of $(id).children) { b.setAttribute("aria-pressed", b.dataset.v === S[id]); b.disabled = id === "lift" && isSample && b.dataset.v !== "squat"; }
+  for (const id of ['lift', 'unit']) for (const b of $(id).children) { b.setAttribute('aria-pressed', b.dataset.v === S[id]); b.disabled = id === 'lift' && isSample && b.dataset.v !== 'squat'; }
   $('barW').replaceChildren(...(S.unit === 'kg' ? [20, 15, 25] : [45, 35, 55]).map(v => el('option', {value: v, text: v + ' ' + S.unit})));
-  for (const id of ['load', 'pauseT', 'barW', 'plateMm', 'slow', 'fps', 'src', 'model']) $(id).value = S[id];
-  $('collars').checked = S.collars; $('crowd').checked = S.crowd; $('steady').checked = S.steady; drawBarbell();
+  for (const id of ['load', 'count', 'barW', 'plateMm', 'slow', 'fps', 'src', 'model']) $(id).value = S[id];
+  for (const id of ['paused', 'collars', 'crowd', 'steady']) $(id).checked = S[id];
+  summary(); drawBarbell();
 }
+function summary() {
+  $('setSum').textContent = `${NAME[S.lift]}, ${S.load} ${S.unit}${S.paused ? `, ${S.count} count pause` : ''}`; $('countBox').hidden = !S.paused;
+  $('countNote').textContent = `One count is one second ${{squat: 'at the bottom', bench: 'on the chest', deadlift: 'held partway up'}[S.lift]}.`;
+}
+const changed = () => { summary(); drawBarbell(); keep(); recompute(); };
 for (const id of ['lift', 'unit']) $(id).addEventListener('click', e => {
   const v = e.target.dataset.v; if (!v || v === S[id]) return;
   if (id === 'unit') { S.load = Math.round(S.load * (v === 'lb' ? 1 / KG : KG) * 2) / 2; S.barW = v === 'kg' ? 20 : 45; }
   S[id] = v; showSettings(); keep(); recompute();
 });
-for (const id of ['load', 'pauseT', 'barW', 'plateMm', 'slow', 'fps']) $(id).addEventListener('input', () => { const v = parseFloat($(id).value); if (!(v >= 0) || (v === 0 && id !== 'pauseT')) return; S[id] = v; drawBarbell(); keep(); recompute(); });
+for (const id of ['load', 'barW', 'plateMm', 'slow', 'fps']) $(id).addEventListener('input', () => { const v = parseFloat($(id).value); if (!(v > 0)) return; S[id] = v; changed(); });
+for (const [id, d] of [['less', -1], ['more', 1]]) $(id).onclick = () => { S.load = Math.max(step(), S.load + d * step()); $('load').value = S.load; changed(); };
+$('count').addEventListener('input', () => { const v = Math.round(+$('count').value); if (v >= 1 && v <= 10) { S.count = v; changed(); } });
+for (const [id, d] of [['cLess', -1], ['cMore', 1]]) $(id).onclick = () => { S.count = Math.min(10, Math.max(1, S.count + d)); $('count').value = S.count; changed(); };
 for (const id of ['src', 'model']) $(id).addEventListener('input', () => { S[id] = $(id).value; keep(); });
-for (const id of ['collars', 'crowd', 'steady']) $(id).addEventListener('input', () => { S[id] = $(id).checked; drawBarbell(); keep(); });
+for (const id of ['paused', 'collars', 'crowd', 'steady']) $(id).addEventListener('input', () => { S[id] = $(id).checked; changed(); });
 $('myRpe').addEventListener('input', () => recompute());
 
 // ---------- barbell ----------
@@ -49,7 +61,7 @@ function barShapes(w, h) {
 }
 function drawBarbell() {
   const e = $('barbell'), w = e.clientWidth || 330; e.replaceChildren();
-  for (const [c, x, y, a, b] of barShapes(w, 112)) sv(e, 'rect', {x, y, width: a, height: b, rx: 1.5, fill: c, stroke: '#0b0c0d', 'stroke-width': 1});
+  for (const [c, x, y, a, b] of barShapes(w, 84)) sv(e, 'rect', {x, y, width: a, height: b, rx: 1.5, fill: c, stroke: '#0b0c0d', 'stroke-width': 1});
   const {out, rest} = plates();
   $('plates').textContent = rest < -1e-6 ? `That is lighter than the bar${S.collars ? ' and collars' : ''}.` : (out.length ? out.join(' + ') + ' each side' : 'Empty bar') + (rest > 1e-6 ? `, with ${fmt(rest, 1)} ${S.unit} that standard plates can’t make` : '');
 }
@@ -60,7 +72,7 @@ const near = t => { const f = raw.frames; let a = 0, b = f.length - 1; while (a 
 const idx = t => res?.v ? Math.min(res.n - 1, Math.max(0, Math.round((t / S.slow - res.t0) * res.fs))) : 0;
 const vtOf = i => (res.t0 + i / res.fs) * S.slow;
 function backdrop(src) {
-  if (!raw?.sample || src) return void g.drawImage(src || vid, 0, 0, cv.width, cv.height);
+  if (!raw?.sample) return void (src ? src(g, cv.width, cv.height) : g.drawImage(vid, 0, 0, cv.width, cv.height));
   const s = raw; g.fillStyle = '#34383b'; g.fillRect(0, 0, s.W, s.H); g.fillStyle = '#3d4245'; for (let x = 40; x < s.W; x += 220) g.fillRect(x, 0, 3, s.ground);
   g.fillStyle = '#a9835a'; g.fillRect(0, s.ground, s.W, s.H); g.fillStyle = '#8c6b48'; g.fillRect(0, s.ground, s.W, 5);
   g.fillStyle = '#1f2224'; g.fillRect(648, 190, 16, s.ground - 190); g.fillRect(610, s.ground - 12, 130, 12); g.fillRect(618, 300, 34, 10);
@@ -73,28 +85,78 @@ function figure(f) { // simulated lifter
   const c = SPEC[S.unit][plates().out[0]]?.[0] || '#555'; g.globalAlpha = .8; disc(raw.plateR, '#111'); disc(raw.plateR - 4, c); g.globalAlpha = 1; disc(raw.plateR * .42, '#1a1c1e'); disc(12, '#c6cbce');
   limb('#a87c62', 24, 13, 15);
 }
+// Points between two measured frames, so a 60 fps clip stays smooth.
+function frameAt(t) {
+  const F = raw.frames, a = near(t), A = F[a], B = F[t > A.vt ? a + 1 : a - 1]; if (!A || !B) return A;
+  const u = (t - A.vt) / (B.vt - A.vt); if (!(u > 0 && u < 1) || Math.abs(B.vt - A.vt) > .2) return A;
+  const m = (p, q) => p && q ? {...p, x: p.x + (q.x - p.x) * u, y: p.y + (q.y - p.y) * u} : p;
+  return {...A, bar: m(A.bar, B.bar), cam: m(A.cam, B.cam), lm: A.lm && B.lm ? A.lm.map((p, k) => m(p, B.lm[k])) : A.lm};
+}
+const CHAIN = ['shoulder', 'hip', 'knee', 'ankle', 'toe'], ARM = ['shoulder', 'elbow', 'wrist'];
+const repAt = i => { const R = res.reps; let k = 0; R.forEach((q, j) => { if (i >= startOf(q, S.lift, res.fs)) k = j; }); return k; };
 function overlay(t) {
-  const f = raw.frames[near(t)], u = cv.width / 800 + .15, i = idx(t); if (!f) return;
+  if (!raw.frames.length) return; const f = frameAt(t), u = cv.width / 900 + cv.height / 2400 + .1, i = idx(t);
   if (raw.sample) figure(f);
-  const r = res?.reps?.find(q => i >= (q.d0 ?? q.s) - 2 && i <= q.e + res.fs * .5) || res?.reps?.[rep];
+  const r = res?.reps?.[res.v ? repAt(i) : 0], ox = f.cam?.x || 0, oy = f.cam?.y || 0, z = res?.scale, px = (x, y) => [x / z + ox, oy - y / z], P = res?.pose, side = P && P.view !== 'front';
+  const stroke = (pts, w, c, edge = '#0b0c0dcc') => { g.lineCap = g.lineJoin = 'round'; for (const [W, k] of [[w + 3, edge], [w, c]]) { g.beginPath(); pts.forEach(p => g.lineTo(...p)); g.lineWidth = W * u; g.strokeStyle = k; g.stroke(); } };
+  const dot = ([x, y], s, c, edge = '#15151c', w = 2) => { g.beginPath(); g.arc(x, y, s * u, 0, 7); g.fillStyle = c; g.fill(); if (w) { g.lineWidth = w * u; g.strokeStyle = edge; g.stroke(); } };
+  const label = (s, x, y, a = 'center') => { g.font = `600 ${15 * u}px Barlow,Arial,sans-serif`; g.textAlign = a; g.lineWidth = 4 * u; g.strokeStyle = '#0b0c0dcc'; g.strokeText(s, x, y); g.fillStyle = '#fff'; g.fillText(s, x, y); g.textAlign = 'left'; };
+  const tags = $('showTags').checked, q = r && tags ? live(res, r, i, S) : [];
+  if (r && side && tags && (S.lift === 'bench' || !P.skew)) { // reference line
+    const p = P.p, x = S.lift === 'bench' ? p.shoulder.x[i] : (p.heel.x[i] + p.toe.x[i]) / 2, [X] = px(x, 0); g.setLineDash([1, 9 * u]); g.lineCap = 'round'; g.lineWidth = 3 * u; g.strokeStyle = '#ffffffcc'; g.beginPath(); g.moveTo(X, cv.height * .06); g.lineTo(X, cv.height * .97); g.stroke(); g.setLineDash([]);
+    label(S.lift === 'bench' ? 'shoulder line' : 'mid-foot', X + 8 * u, cv.height * .97, 'left');
+  }
   if ($('showPath').checked && r) {
-    const ox = f.cam?.x || 0, oy = f.cam?.y || 0, pt = k => [res.x[k] / res.scale + ox, oy - res.y[k] / res.scale], line = (a, b, c) => { if (a == null || b <= a) return; for (const [w, col] of [[7, '#0b0c0dcc'], [3.6, c]]) { g.strokeStyle = col; g.lineWidth = w * u; g.lineCap = g.lineJoin = 'round'; g.beginPath(); for (let k = a; k <= b; k++) g.lineTo(...pt(k)); g.stroke(); } };
-    const a0 = r.d0 ?? r.s; line(r.d0, Math.min(i, r.d1 ?? 0), '#6ea8ff'); line(r.s, Math.min(i, r.e), '#ff5f69');
-    if (i < a0 || i > r.e) { line(r.d0, r.d1, '#6ea8ff'); line(r.s, r.e, '#ff5f69'); }
+    const gap = Math.max(1, Math.round(res.fs * .07)), trail = (a, b, c) => { for (let k = a; k <= b; k += gap) dot(px(res.x[k], res.y[k]), 3, c, '#0b0c0d99', 1.2); };
+    if (r.d0 != null) trail(r.d0, Math.min(i, r.d1), C.down); trail(r.s, Math.min(i, r.e), C.up);
   }
   if ($('showBody').checked && f.lm) {
-    const P = f.lm, vis = k => P[k].v > .35;
-    for (const [w, c] of [[5, '#0b0c0d99'], [2.4, '#fff']]) { g.strokeStyle = c; g.lineWidth = w * u; g.beginPath(); for (const [a, b] of BONES) if (vis(a) && vis(b)) { g.moveTo(P[a].x, P[a].y); g.lineTo(P[b].x, P[b].y); } g.stroke(); }
-    P.forEach((p, k) => { const s = (k < 11 || (k > 16 && k < 23) ? 2.6 : 4.6) * u; g.globalAlpha = vis(k) ? 1 : .35; g.beginPath(); g.arc(p.x, p.y, s, 0, 7); g.fillStyle = k > 32 ? '#ffd23e' : '#fff'; g.fill(); g.lineWidth = 1.4 * u; g.strokeStyle = '#0b0c0d'; g.stroke(); }); g.globalAlpha = 1;
+    const M = f.lm, vis = k => M[k].v > .35; g.lineWidth = (side ? 1.6 : 4) * u; g.strokeStyle = side ? '#ffffff8c' : C.good; g.beginPath(); for (const [a, b] of BONES) if (vis(a) && vis(b)) { g.moveTo(M[a].x, M[a].y); g.lineTo(M[b].x, M[b].y); } g.stroke();
+    M.forEach((p, k) => { if (vis(k)) dot([p.x, p.y], side ? 2.2 : 3.6, '#fff', '#15151c', side ? .8 : 1.6); });
+    if (side) {
+      const at = k => px(P.p[k].x[i], P.p[k].y[i]), col = (a, b) => { const h = q.find(l => l.at && (l.at.length === 2 ? l.at[0] === a && l.at[1] === b : l.at[0] === b)); return h && h.state !== 'info' ? C[h.state] : C.good; };
+      const show = k => P.p[k].conf > .3;
+      for (const ch of [CHAIN, ARM]) for (let k = 1; k < ch.length; k++) if (show(ch[k]) && show(ch[k - 1])) stroke([at(ch[k - 1]), at(ch[k])], 4.5, col(ch[k - 1], ch[k]));
+      for (const k of new Set([...CHAIN, ...ARM])) if (show(k)) dot(at(k), 5.5, '#fff', '#15151c', 2.5);
+      const G = ghost(r); if (G) { // best rep, same moment, planted on the same foot
+        const j = indexAt(res, G.ref, moment(res, r, i, S.lift)), [sx, sy] = shift(res, i, j, S.lift), gp = k => px(P.p[k].x[j] + sx, P.p[k].y[j] + sy);
+        for (const ch of S.lift === 'bench' ? [ARM] : [CHAIN, ARM]) stroke(ch.map(gp), 4, '#fff');
+        if (G.gap && Math.abs(moment(res, r, i, S.lift) - G.gap.u) < .06) { const [x, y] = gp(G.gap.k); g.beginPath(); g.arc(x, y, 34 * u, 0, 7); g.lineWidth = 5 * u; g.strokeStyle = '#ff3b3b'; g.stroke(); }
+      }
+      if (tags) q.filter(l => l.at).forEach((l, n) => { // numbered callouts, matching the panel
+        const a = l.at.map(at), x = a.reduce((s, p) => s + p[0], 0) / a.length, y = a.reduce((s, p) => s + p[1], 0) / a.length, d = (n ? -1 : 1) * P.face;
+        const X = Math.min(cv.width - 20 * u, Math.max(20 * u, x + d * 62 * u)), Y = Math.max(20 * u, y + (n === 2 ? 34 : -20) * u); stroke([[x, y], [X, Y]], 1.6, C[l.state]); dot([X, Y], 14, C[l.state], '#15151c', 3);
+        g.fillStyle = '#15151c'; g.font = `700 ${21 * u}px "Barlow Condensed",Arial,sans-serif`; g.textAlign = 'center'; g.fillText(n + 1, X, Y + 7 * u); g.textAlign = 'left';
+      });
+    }
   }
-  if (f.bar?.c > 0) { g.fillStyle = '#ff5f69'; g.strokeStyle = '#fff'; g.lineWidth = 2 * u; g.beginPath(); g.arc(f.bar.x, f.bar.y, 6 * u, 0, 7); g.fill(); g.stroke(); }
-  if ($('showHud').checked) {
-    const z = Math.max(13, cv.width / 34), pad = z * .6, w = z * 11.8, h = z * 5.4; g.fillStyle = '#0c0d0ed9'; g.fillRect(pad, pad, w, h);
-    g.fillStyle = '#fff'; g.textBaseline = 'alphabetic'; g.font = `700 ${z * 1.5}px "Barlow Semi Condensed",Arial,sans-serif`; g.fillText(`${S.load} ${S.unit}`, pad * 2, pad + z * 1.65);
-    g.save(); g.translate(pad * 2, pad + z * 1.95); for (const [c, x, y, a, b] of barShapes(w - pad * 2, z * 1.5)) { g.fillStyle = c; g.fillRect(x, y, a, b); } g.restore();
-    if (res?.v) { const q = res.v[i], now = res.reps.find(r => i >= (r.d0 ?? r.s) && i <= r.e), ph = !now ? 'Set' : 'Rep ' + now.n + (i < (now.d1 ?? now.s) ? ', down' : i < now.s ? ', pause' : ', up'); g.font = `600 ${z * 1.05}px Barlow,Arial,sans-serif`; g.fillText(`${Math.abs(q).toFixed(2)} m/s  ${ph}`, pad * 2, pad + z * 4.8); }
-  }
+  if (f.bar?.c > 0) { dot([f.bar.x, f.bar.y], 4, '#fff', '#15151c', 1.5); g.beginPath(); g.arc(f.bar.x, f.bar.y, 13 * u, 0, 7); g.lineWidth = 3.5 * u; g.strokeStyle = C.up; g.stroke(); }
 }
+// What the white ghost is compared with.
+let pair = null; // [rep index, reference index]
+const ranked = () => res.reps.map((q, k) => k).sort((a, b) => (res.reps[b].score ?? 0) - (res.reps[a].score ?? 0) || res.reps[b].mcv - res.reps[a].mcv);
+function ghost(r) { if (!$('showGhost').checked || !pair || !res.pose || res.pose.view === 'front') return null; const ref = res.reps[pair[1]]; return ref === r ? null : {ref, gap: biggestGap(res, r, ref, S.lift)}; }
+
+// ---------- coach panel ----------
+function coach(t, off) { // off: outside the tracked part of the clip
+  const i = idx(t), R = res.reps, k = repAt(i), r = R[k], begun = i >= startOf(r, S.lift, res.fs), o = opts(), sec = v => v == null ? '–' : v.toFixed(1) + ' s', done = q => q.checks.filter(c => begun && i >= c.i || q.n - 1 < k);
+  const sc = q => gradable(q.checks) && q.n - 1 <= k ? score(done(q)) : null, end = i >= r.e, when = (v, at = r.e) => begun && i >= at ? v : '–', last = k === R.length - 1, m = maxes(S.load, r.n, r.rir, last ? o.rpe : null);
+  const tipRep = end ? r : R[k - 1], view = {side: 'side view', angled: 'angled view', front: 'front view'}[res.pose?.view] || 'bar only';
+  const nums = [...(S.lift === 'deadlift' ? [] : [['Lowering', when(sec(r.tDown), r.d1 ?? r.e)]]), ['Time up', when(sec(r.tUp))], ['Average speed', when(fmt(r.mcv) + ' m/s')], ['Peak speed', when(fmt(r.pcv) + ' m/s', r.pk)], ['Speed vs rep 1', k ? when((r.mcv >= R[0].mcv ? '+' : '−') + Math.abs(Math.round((r.mcv / R[0].mcv - 1) * 100)) + '%') : '–'], ['RPE', when(last && o.rpe ? String(o.rpe) : r.rpe <= 5 ? '≤5' : String(r.rpe))], ['Estimated 1RM', when(round(m.one) + ' ' + S.unit)]];
+  if (S.paused) nums.push(['Pause', when(sec(heldFor(r, S.lift)), S.lift === 'deadlift' ? r.e : r.s)]);
+  let lo = Infinity, hi = -Infinity, vm = .1; for (let j = 0; j < res.n; j++) { lo = Math.min(lo, res.y[j]); hi = Math.max(hi, res.y[j]); vm = Math.max(vm, Math.abs(res.v[j])); }
+  return {lift: S.lift, title: NAME[S.lift], load: `${S.load} ${S.unit}`, bar: barShapes, sub: `${view}, rep ${k + 1} of ${R.length}`, score: sc(r), phases: PHASES[S.lift].map((p, j) => S.paused && j === 1 && S.lift !== 'deadlift' ? 'pause' : p), phase: phaseAt(res, r, i, S.lift), cur: k,
+    reps: R.map(q => ({score: sc(q), states: q.checks.map(c => q.n - 1 < k || q === r && begun && i >= c.i ? c.state : 'wait')})),
+    chart: {y: res.y, v: res.v, n: res.n, i, marks: R.map(q => startOf(q, S.lift, res.fs)), lo, hi, top: hi, vm}, now: i / res.fs, total: (res.n - 1) / res.fs, speed: off ? 0 : res.v[i], nums, live: live(res, r, i, S).map(l => off ? {...l, value: '–', state: 'wait'} : l),
+    checks: r.checks.map(c => ({...c, state: begun && i >= c.i ? c.state : 'wait'})), tip: tipRep && tipFor(tipRep.checks), hint: !res.pose || res.pose.view === 'front' ? 'Film from the side for joint angles and a score' : ''};
+}
+let hits = [];
+function paintPanel() {
+  if (!res?.reps?.length || pc.hidden) return; const w = pc.clientWidth; if (!w) return; const d = Math.min(2.5, devicePixelRatio || 1), W = Math.round(w * d), H = Math.round(W * SIDE.h / SIDE.w);
+  if (pc.width !== W || pc.height !== H) { pc.width = W; pc.height = H; } hits = drawPanel(pc.getContext('2d'), coach(vt), 0, 0, W, false).map(q => ({i: q.i, x: q.x / d, y: q.y / d, w: q.w / d, h: q.h / d}));
+}
+pc.onclick = e => { const b = pc.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top, q = hits.find(q => x >= q.x && x <= q.x + q.w && y >= q.y && y <= q.y + q.h); if (q) pick(q.i); };
+
 function drawSetup() {
   const s = setup; g.drawImage(vid, 0, 0, cv.width, cv.height); const u = cv.width / 500;
   for (const [w, c] of [[6, '#0b0c0d'], [3, '#ffd23e']]) { g.strokeStyle = c; g.lineWidth = w * u; g.beginPath(); g.arc(s.x, s.y, s.r, 0, 7); g.moveTo(s.x - s.r * .2, s.y); g.lineTo(s.x + s.r * .2, s.y); g.moveTo(s.x, s.y - s.r * .2); g.lineTo(s.x, s.y + s.r * .2); g.stroke(); }
@@ -102,7 +164,7 @@ function drawSetup() {
 }
 function paint() {
   if (setup) return setup.ready ? drawSetup() : undefined;
-  backdrop(); if (!busy) overlay(vt);
+  backdrop(); if (!busy) { overlay(vt); paintPanel(); }
   const [a, b] = span(); if (document.activeElement !== $('scrub') || playing) $('scrub').value = (vt - a) / (b - a) * 1000;
   for (const s of document.querySelectorAll('.head-line')) { const x = s._x?.(vt / S.slow); s.setAttribute('visibility', x == null ? 'hidden' : 'visible'); if (x != null) { s.setAttribute('x1', x); s.setAttribute('x2', x); } }
 }
@@ -123,7 +185,7 @@ async function play(from, to) {
   if (!raw || busy || setup) return; pause(); const [a, b] = span();
   if (from != null) vt = from; else if (vt >= b - .05) vt = a;
   stopAt = to ?? null;
-  if (!raw.sample) { vid.playbackRate = +$('rate').value; await seek(vt); try { await vid.play(); } catch { return say('The browser blocked playback. Press Play again.', true); } }
+  if (!raw.sample) { vid.muted = !$('sound').checked; vid.playbackRate = +$('rate').value; await seek(vt); try { await vid.play(); } catch { return say('The browser blocked playback. Press Play again.', true); } }
   playing = true; $('play').textContent = 'Pause'; lastTick = performance.now(); loopId = requestAnimationFrame(tick);
 }
 async function go(t) { pause(); const [a, b] = span(); vt = Math.min(b, Math.max(a, t)); if (!raw.sample) await seek(vt); paint(); }
@@ -133,7 +195,8 @@ $('prevF').onclick = () => nudge(-1); $('nextF').onclick = () => nudge(1);
 $('scrub').oninput = () => { const [a, b] = span(); go(a + (b - a) * $('scrub').value / 1000); };
 $('rate').oninput = () => { vid.playbackRate = +$('rate').value; };
 cv.addEventListener('keydown', e => { if (setup) return; if (e.key === ' ') { e.preventDefault(); $('play').click(); } if (e.key === 'ArrowLeft') { e.preventDefault(); nudge(-1); } if (e.key === 'ArrowRight') { e.preventDefault(); nudge(1); } });
-for (const i of ['showBody', 'showPath', 'showHud']) $(i).oninput = paint;
+for (const i of ['showBody', 'showPath', 'showTags', 'showGhost']) $(i).oninput = paint;
+$('sound').oninput = () => { vid.muted = !$('sound').checked; };
 
 // Seek, then report the time stamp of the frame actually shown (null = browser did not say).
 let seekQ = Promise.resolve();
@@ -184,19 +247,19 @@ function bodyPoints(canvas, want) {
 const wc = document.createElement('canvas'), wg = wc.getContext('2d', {willReadFrequently: true});
 const grab = () => { wg.drawImage(vid, 0, 0, wc.width, wc.height); return Gray.from(wg.getImageData(0, 0, wc.width, wc.height)); };
 function mode(m) { // 'results' | 'setup' | 'busy'
-  $('results').hidden = m !== 'results'; $('playCtl').hidden = $('layers').hidden = m !== 'results'; $('setup').hidden = m !== 'setup';
-  $('run').hidden = m !== 'setup' && (isSample || m === 'busy'); $('run').textContent = m === 'results' ? 'Adjust and analyze again' : 'Analyze the set';
+  $('results').hidden = pc.hidden = $('playCtl').hidden = $('layers').hidden = $('export').hidden = m !== 'results'; $('setup').hidden = m !== 'setup'; $('soundChip').hidden = isSample;
+  $('setBox').hidden = m === 'busy'; $('setBox').open = m === 'setup'; $('run').hidden = m !== 'setup' && (isSample || m === 'busy'); $('run').className = m === 'setup' ? 'go' : ''; $('run').textContent = m === 'results' ? 'Change trim or plate' : 'Analyze the set';
   $('cancel').hidden = $('prog').hidden = m !== 'busy'; cv.classList.toggle('setup', m === 'setup'); $('sampleBtn').hidden = isSample;
 }
 $('file').onchange = async () => {
   const f = $('file').files[0]; $('file').value = ''; if (!f) return;
   if (busy) { stopRun = true; await runDone; }
-  pause(); if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(f); say('Opening the video…');
+  pause(); if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(f); clip = f; say('Opening the video…');
   const good = await new Promise(r => { vid.onloadeddata = () => r(true); vid.onerror = () => r(false); vid.src = url; vid.load(); });
   if (!good || !vid.videoWidth) return say('This browser can’t read that video. On a computer, iPhone clips often need Safari, or set Camera to “Most Compatible” under Formats and export as MP4.', true);
   if (!isFinite(vid.duration)) { vid.currentTime = 1e7; await new Promise(r => { vid.ondurationchange = () => isFinite(vid.duration) && r(); setTimeout(r, 3000); }); }
   if (isSample) { isSample = false; Object.assign(S, {load: 100}, mySet); $('myRpe').value = ''; showSettings(); }
-  raw = null; res = null; const k = Math.min(1, 960 / Math.max(vid.videoWidth, vid.videoHeight));
+  raw = null; res = null; pair = null; const k = Math.min(1, 960 / Math.max(vid.videoWidth, vid.videoHeight));
   wc.width = Math.round(vid.videoWidth * k); wc.height = Math.round(vid.videoHeight * k); const z = Math.min(1600, Math.max(960, vid.videoWidth, vid.videoHeight)) / Math.max(vid.videoWidth, vid.videoHeight); fitCanvas(Math.round(vid.videoWidth * z), Math.round(vid.videoHeight * z));
   $('t0').value = 0; $('t1').value = 1000; $('cr').min = Math.round(Math.min(cv.width, cv.height) * .03); $('cr').max = Math.round(Math.min(cv.width, cv.height) * .45);
   setup = {x: cv.width / 2, y: cv.height / 2, r: Math.min(cv.width, cv.height) * .15, touched: false}; mode('setup'); await atStart();
@@ -209,7 +272,7 @@ async function atStart(force) {
   setup.ready = true; const k = cv.width / wc.width;
   const guess = near => { const p = findPlate(grab(), near); if (p) Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k}); $('cr').value = setup.r; drawSetup(); };
   if (!setup.touched) guess(); else drawSetup();
-  say('Move Start to just before the first rep and End to just after the last. Then tap the middle of the near plate, and drag the yellow circle or its dot if it misses the rim. If the plate looks oval, match its height.');
+  say('Trim to your set, check the yellow circle on the plate, then press Analyze.');
   try { // use the hands to choose between plates
     await getModel(); if (no !== guessNo || !setup || setup.touched || busy) return;
     wg.drawImage(vid, 0, 0, wc.width, wc.height); const b = bodyPoints(wc); if (b && !setup.touched) guess({x: (b[15].x + b[16].x) / 2 / k, y: (b[15].y + b[16].y) / 2 / k});
@@ -236,6 +299,8 @@ $('run').onclick = () => {
   runDone = track();
 };
 let lastSetup = null;
+// The lifter's hands are on the bar. Anyone whose aren't is a spotter, a judge or the crowd.
+const holding = (lm, bar, r) => !bar || Math.min(...[15, 16].map(k => Math.hypot(lm[k].x - bar.x, lm[k].y - bar.y))) < 3 * r;
 async function track() {
   clearTimeout(tmr); guessNo++; const s = lastSetup = {...setup}, a = tOf('t0'), b = tOf('t1'), k = cv.width / wc.width; stopRun = false; busy = true; setup = null; res = null; mode('busy'); $('prog').value = 0;
   const job = {W: cv.width, H: cv.height, plateR: s.r, frames: [], start: a, end: b}, back = () => { raw = null; busy = false; setup = s; mode('setup'); };
@@ -255,15 +320,15 @@ async function track() {
       if (!tr) tr = new PlateTracker(gr, s.x / k, s.y / k, s.r / k);
       if (S.src === 'plate') { const p = tr.step(gr, steps); f.bar = {x: p.x * k, y: p.y * k, c: p.c}; }
       if (cam) { const q = f.bar || {x: s.x, y: s.y}, c = cam.step(gr, {x: q.x / k, y: q.y / k, r: s.r / k}); f.cam = {x: c.x * k, y: c.y * k}; }
-      if (bodyOk) { f.lm = bodyPoints(wc, {bar: f.bar || {x: s.x, y: s.y}, hip}); if (f.lm) hip = f.lm[34]; }
+      if (bodyOk) { f.lm = bodyPoints(wc, {bar: f.bar || {x: s.x, y: s.y}, hip}); if (f.lm && !holding(f.lm, f.bar, s.r)) f.lm = null; if (f.lm) hip = f.lm[34]; }
       if (S.src === 'hands' && f.lm) { const q = [15, 16].map(j => f.lm[j]).filter(p => p.v > .3); if (q.length) f.bar = {x: q.reduce((z, p) => z + p.x, 0) / q.length, y: q.reduce((z, p) => z + p.y, 0) / q.length, c: 1}; }
       job.frames.push(f);
       if (i % 3 === 0) { vt = t; g.drawImage(vid, 0, 0, cv.width, cv.height); overlay(t); if (f.bar) { g.strokeStyle = f.bar.c ? '#ffd23e' : '#ff5f69'; g.lineWidth = 3; g.beginPath(); g.arc(f.bar.x, f.bar.y, s.r, 0, 7); g.stroke(); }
         $('prog').value = i / N; const left = (performance.now() - w0) / (i + 1) * (N - i) / 1000; say(i < 15 ? 'Tracking the bar and body…' : `Tracking the bar and body, about ${left < 60 ? Math.ceil(left) + ' s' : Math.ceil(left / 60) + ' min'} left. Keep this tab open.`); await new Promise(r => setTimeout(r)); }
     }
-    busy = false; rep = 0; saved = false; recompute();
+    busy = false; rep = 0; pair = null; saved = false; recompute();
     if (res.error) { const m = res.error; back(); await atStart(); say(m, true); return; }
-    mode('results'); say(bodyOk ? 'Done. Change the lift, weight or plate size and the numbers update.' : 'Done, but the body model didn’t load, so there is no body position analysis.', !bodyOk);
+    mode('results'); say(bodyOk ? 'Done. Press Play, or save the video with everything on it.' : 'Done, but the body model didn’t load, so there is no body position analysis.', !bodyOk);
     await pick(0, false);
   } catch (e) { console.error(e); back(); await atStart(); say(e.message || 'Tracking stopped with an error.', true); }
 }
@@ -271,47 +336,87 @@ async function track() {
 // ---------- results ----------
 const tip = $('tip'); const showTip = (e, t) => { tip.textContent = t; tip.hidden = false; const w = tip.offsetWidth, h = tip.offsetHeight; tip.style.left = Math.min(innerWidth - w - 8, Math.max(8, e.clientX + 14)) + 'px'; tip.style.top = Math.max(8, e.clientY - h - 12) + 'px'; }; const hideTip = () => { tip.hidden = true; };
 const inKg = v => S.unit === 'kg' ? v : v * KG, round = v => { const q = S.unit === 'kg' ? 2.5 : 5; return Math.round(v / q) * q; }, wt = v => round(v) + ' ' + S.unit;
-const opts = () => { const c = calibrate(sets, S.lift); return {lift: S.lift, load: S.load, slow: S.slow, plateM: S.plateMm / 1000, v1: c?.v1, perRep: c?.perRep, rpe: parseFloat($('myRpe').value) || null, cal: c}; };
+const opts = () => { const c = calibrate(sets, S.lift); return {lift: S.lift, load: S.load, slow: S.slow, plateM: S.plateMm / 1000, v1: c?.v1, perRep: c?.perRep, rpe: parseFloat($('myRpe').value) || null, cal: c, paused: S.paused, count: S.count}; };
 function recompute() {
   if (!raw || setup || busy) return; res = analyze(raw, opts());
-  if (res.error) { if (!isSample || S.lift !== 'squat') say(res.error, true); $('results').hidden = true; paint(); return; }
-  if ($('status').className === 'bad') say(''); if (!isSample) { /* keep status */ } else say('Simulated sample: a paused squat triple. Choose your own video to replace it.');
-  $('results').hidden = false; rep = Math.min(rep, res.reps.length - 1); render(); paint();
+  if (res.error) { say(res.error, true); $('results').hidden = pc.hidden = $('export').hidden = true; paint(); return; }
+  for (const r of res.reps) { r.checks = checks(res, r, opts()); r.score = gradable(r.checks) ? score(r.checks) : null; }
+  if (!pair || pair.some(k => k >= res.reps.length)) { const q = ranked(); pair = q.length > 1 ? [q.at(-1), q[0]] : null; }
+  if (isSample) say('Simulated sample set. Choose New video to replace it.'); else if ($('status').className === 'bad') say('');
+  $('results').hidden = pc.hidden = $('export').hidden = false; rep = Math.min(rep, res.reps.length - 1); stillKey = ''; render(); paint();
 }
-async function pick(i, replay = true) { rep = i; render(); const r = res.reps[i], a = vtOf(Math.max(0, (r.d0 ?? r.s) - Math.round(res.fs * .2))); replay ? play(a, vtOf(Math.min(res.n - 1, r.e + Math.round(res.fs * .3)))) : await go(vtOf(r.iLow)); }
+async function pick(i, replay = true) { rep = i; const r = res.reps[i], a = vtOf(Math.max(0, startOf(r, S.lift, res.fs) - Math.round(res.fs * .2))); replay ? play(a, vtOf(Math.min(res.n - 1, r.e + Math.round(res.fs * .3)))) : await go(vtOf(r.iLow)); render(); }
 const jump = i => { go(vtOf(i)); cv.scrollIntoView({block: 'nearest', behavior: matchMedia('(prefers-reduced-motion:reduce)').matches ? 'auto' : 'smooth'}); };
+$('tabs').onclick = e => { const v = e.target.dataset.v; if (v) { tab = v; render(); paint(); } };
 
-const easy = M => M.rough && !$('myRpe').value;
+const easy = M => M.rough && !$('myRpe').value, plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 function render() {
-  const R = res.reps, o = opts(), M = res.maxes, last = res.last, r = R[rep], rpe = o.rpe ?? last.rpe, rir = Math.max(0, 10 - rpe);
-  // headline numbers
-  const fig = (k, v, u, s) => el('div', {}, el('div', {class: 'k', text: k}), el('div', {class: 'big'}, v, el('small', {text: u ? ' ' + u : ''})), el('div', {class: 's', text: s}));
-  const timed = R.filter(q => q.pause != null), hit = timed.filter(q => q.pause >= S.pauseT - .05), low = rpe <= 5;
-  $('nums').replaceChildren(el('h2', {text: `${S.load} ${S.unit} for ${R.length} ${R.length === 1 ? 'rep' : 'reps'}, ` + (low ? 'with five or more left' : rir < .5 ? 'with nothing left' : `with about ${rir} left`)}),
-    fig('Last rep speed', fmt(last.mcv), 'm/s', R.length > 1 ? `${Math.round(last.loss * 100)}% slower than the fastest rep` : `peak ${fmt(last.pcv)} m/s`),
-    fig(o.rpe ? 'Your RPE' : 'Estimated RPE', (low ? '≤5' : String(rpe)), '', o.rpe ? `speed suggests ${last.rpe <= 5 ? '5 or less' : last.rpe}` : o.cal ? `from your ${o.cal.n} logged sets` : low ? 'an easy set, hard to pin down' : 'give or take 1'),
-    fig('Estimated 1RM', String(round(M.one)), S.unit, easy(M) ? `likely ${round(M.low)} or more` : `likely ${round(M.low)} to ${round(M.high)}`),
-    timed.length ? fig('Pauses held', `${hit.length} of ${timed.length}`, '', `at least ${S.pauseT} s`) : fig('Peak speed', fmt(Math.max(...R.map(q => q.pcv))), 'm/s', 'fastest moment of the set'));
-  const warns = [...res.warn]; if (!res.pose && !isSample) warns.push('No body was found, so there is no body position analysis.');
-  if (res.pose?.skew) warns.push(`At this scale the lifter would be about ${fmt(res.pose.height, 1)} m tall. Either the circle or plate diameter is off, which would make every speed wrong, or the phone is very close to the plate. Bar-to-foot distance is left out.`);
-  if (M.rough && !o.rpe) warns.push('This set moved fast, well short of failure. Maxes from easy sets are rough. A set at RPE 7 or harder gives a better estimate.');
-  $('warn').className = warns.length ? 'warn' : ''; $('warn').replaceChildren(...warns.map(t => el('p', {text: t})));
-  // rep table
-  const top = Math.max(...R.map(q => q.mcv)), head = ['Rep', 'Mean speed', 'Peak', 'Lost', 'Up', 'Down', 'Pause', 'Range', 'RPE'];
-  $('reps').replaceChildren(el('thead', {}, el('tr', {}, ...head.map(h => el('th', {text: h})))), el('tbody', {}, ...R.map((q, i) => { const tr = el('tr', {'aria-selected': i === rep}, el('td', {}, el('button', {text: '▶ ' + q.n, 'aria-label': 'Replay rep ' + q.n, onclick: () => { pick(i); cv.scrollIntoView({block: 'nearest'}); }})),
-    ...[fmt(q.mcv) + ' m/s', fmt(q.pcv) + ' m/s', Math.round(q.loss * 100) + '%', fmt(q.tUp) + ' s', q.tDown == null ? '–' : fmt(q.tDown) + ' s', q.pause == null ? '–' : fmt(q.pause) + ' s', Math.round(q.rom * 100) + ' cm', q.rpe <= 5 ? '≤5' : q.rpe].map(t => el('td', {text: t}))); return tr; })));
-  speedChart(); pathChart(); pauseRows(timed, hit); body(r, o); maxRows(M); logView(o);
-  $('repSeg').replaceChildren(...R.map((q, i) => el('button', {text: 'Rep ' + q.n, 'aria-pressed': i === rep, onclick: () => pick(i, false)}))); $('repSeg').hidden = R.length < 2;
+  const R = res.reps, o = opts(), r = R[rep];
+  for (const b of $('tabs').children) b.setAttribute('aria-selected', b.dataset.v === tab); for (const p of document.querySelectorAll('.pane')) p.hidden = p.dataset.p !== tab;
+  const w = [...res.warn]; if (!res.pose) w.push('The lifter’s body wasn’t found, so only the bar is measured. If other people are in the shot, tick “Other people in the shot” under Camera, plates and tracking, then analyze again.');
+  if (res.pose?.skew) w.push(`At this scale the lifter would be about ${fmt(res.pose.height, 1)} m tall. Either the circle or plate diameter is off, which would make every speed wrong, or the phone is very close to the plate. Bar-to-foot distance is left out.`);
+  $('warn').className = w.length ? 'warn' : ''; $('warn').replaceChildren(...w.map(t => el('p', {text: t})));
+  ({score: scoreTab, reps: repsTab, compare: compareTab, maxes: maxTab, log: () => logView(o)})[tab](R, r, o);
+}
+function scoreTab(R, r) {
+  const graded = R.filter(q => q.score != null), names = R[0].checks.filter(c => c.state !== 'info').map(c => c.name);
+  $('scoreHead').textContent = graded.length ? (graded.length === 1 ? `This rep scored ${graded[0].score}` : `Your set averaged ${Math.round(graded.reduce((s, q) => s + q.score, 0) / graded.length)} out of 100`) : 'Not enough to score';
+  const get = (q, n) => q.checks.find(c => c.name === n), pts = n => R.reduce((s, q) => s + ({good: 1, close: .5}[get(q, n)?.state] || 0), 0), all = names.filter(n => R.every(q => get(q, n)?.state === 'good')), worst = names.filter(n => pts(n) < R.length).sort((a, b) => pts(a) - pts(b))[0];
+  const bad = worst && R.map(q => get(q, worst)).filter(Boolean).sort((a, b) => ({fix: 0, close: 1, good: 2}[a.state] - {fix: 0, close: 1, good: 2}[b.state]))[0], where = worst && R.filter(q => get(q, worst)?.state !== 'good').map(q => q.n);
+  $('advice').replaceChildren(el('div', {class: 'strong'}, ...(graded.length ? [] : [el('p', {style: 'display:block', text: 'Scoring needs at least four checks, and most of them need the lifter filmed from the side with the whole body in view.'})]), ...all.slice(0, 2).map(n => el('p', {}, mark('good'), `${n} on every rep`)),
+    bad ? el('div', {class: 'fixbar ' + bad.state, text: bad.tip + (R.length > 1 ? ` (${where.length === R.length ? 'every rep' : 'rep ' + where.join(', ')})` : '')}) : graded.length ? el('div', {class: 'fixbar good', text: 'Nothing to fix. Repeat it next time.'}) : ''));
+  $('grid').replaceChildren(el('thead', {}, el('tr', {}, el('th', {text: 'Check'}), ...R.map(q => el('th', {text: 'R' + q.n})))), el('tbody', {}, ...names.map(n => el('tr', {}, el('td', {text: n}), ...R.map((q, k) => { const c = get(q, n); return el('td', {}, c ? el('button', {'aria-label': `${n}, rep ${q.n}: ${c.value}, ${WORD[c.state]}`, onclick: () => { rep = k; jump(c.i); render(); $('gridNote').textContent = `Rep ${q.n}, ${n.toLowerCase()}: ${c.value}. ${c.note}`; }}, mark(c.state)) : '–'); })))), el('tfoot', {}, el('tr', {}, el('td', {text: 'Score'}), ...R.map(q => el('td', {text: q.score ?? '–'})))));
+  $('gridNote').textContent = 'Green passes, orange is borderline and pink needs work.';
+  $('repSeg').replaceChildren(...R.map((q, k) => el('button', {text: R.length > 5 ? q.n : 'Rep ' + q.n, 'aria-label': 'Rep ' + q.n, 'aria-pressed': k === rep, onclick: () => pick(k, false)}))); $('repSeg').hidden = R.length < 2;
+  $('pauseCard').hidden = !S.paused; if (S.paused) pauseRows(R); stills();
+}
+const WORD = {good: 'pass', close: 'borderline', fix: 'needs work'}, mark = s => el('span', {class: 'mk ' + s, 'aria-hidden': 'true', text: {good: '✓', close: '~', fix: '✕'}[s]});
+// Top, halfway and bottom of the chosen rep, cropped to the lifter.
+let stillKey = '', stillNo = 0;
+async function stills() {
+  const key = rep + S.lift + raw.start; if (key === stillKey || busy || setup || playing || exporting) return; stillKey = key; const no = ++stillNo, r = res.reps[rep], dead = S.lift === 'deadlift', a = r.d0 ?? r.s;
+  const pts = (dead ? [['Floor', r.s], ['Halfway', indexAt(res, r, 1.5)], ['Top', r.e]] : [['Top', a], ['Halfway', indexAt(res, r, .5)], ['Bottom', r.iLow]]), figs = pts.map(([n]) => { const c = el('canvas', {width: 300, height: 400}); return {c, f: el('figure', {}, c, el('figcaption', {text: n}))}; });
+  $('stills').replaceChildren(...figs.map(q => q.f));
+  const xs = [], ys = []; for (let i = a; i <= r.e; i += 4) { const f = raw.frames[near(vtOf(i))]; if (f.lm) for (const p of f.lm) if (p.v > .35) { xs.push(p.x); ys.push(p.y); } if (f.bar) { xs.push(f.bar.x - raw.plateR, f.bar.x + raw.plateR); ys.push(f.bar.y - raw.plateR, f.bar.y + raw.plateR); } }
+  let x0 = Math.max(0, Math.min(...xs) - 20), x1 = Math.min(cv.width, Math.max(...xs) + 20), y0 = Math.max(0, Math.min(...ys) - 20), y1 = Math.min(cv.height, Math.max(...ys) + 20); const w = Math.max(x1 - x0, (y1 - y0) * .75), h = w / .75, X = (x0 + x1 - w) / 2, Y = (y0 + y1 - h) / 2, back = vt, full = el('canvas', {width: cv.width, height: cv.height}), fg = full.getContext('2d');
+  for (const [k, [, i]] of pts.entries()) { const t = vtOf(i); if (!raw.sample) await seek(t); if (no !== stillNo || playing || busy || setup || !raw || exporting) { stillKey = ''; return; } onto(fg, () => { backdrop(); overlay(t); }); const c = figs[k].c.getContext('2d'); c.fillStyle = '#100f15'; c.fillRect(0, 0, 300, 400); c.drawImage(full, X, Y, w, h, 0, 0, 300, 400); }
+  if (!raw.sample) { await seek(back); if (!playing && raw && !setup && !busy) paint(); }
+}
+function repsTab(R) {
+  const P = res.pose?.view === 'front' ? null : res.pose, J = S.lift === 'bench' ? 'elbow' : 'knee', Jn = J[0].toUpperCase() + J.slice(1), low = R[0], last = R.at(-1), drop = Math.round((1 - last.mcv / low.mcv) * 100), sec = v => v == null ? '–' : fmt(v, 1) + ' s';
+  $('slow-head').textContent = R.length < 2 ? `${fmt(last.mcv)} m/s on the way up` : drop >= 5 ? `You slowed down ${drop}% by the last rep` : drop <= -5 ? `You sped up ${-drop}% by the last rep` : 'Your speed held steady';
+  const cols = [['Speed', q => fmt(q.mcv) + ' m/s'], ['Peak', q => fmt(q.pcv) + ' m/s'], ['RPE', q => q.rpe <= 5 ? '≤5' : q.rpe], ...(S.lift === 'deadlift' ? [] : [['Down', q => sec(q.tDown)]]), ...(S.paused ? [['Pause', q => sec(heldFor(q, S.lift))]] : []), ['Up', q => sec(q.tUp)], ['Travel', q => Math.round(q.rom * 100) + ' cm'], ...(P ? [[Jn, q => Math.round(P[J][S.lift === 'deadlift' ? q.s : q.iLow]) + '°'], ...(S.lift === 'bench' ? [] : [['Back lean', q => Math.round(P.lean[S.lift === 'deadlift' ? q.s : q.iLow]) + '°']])] : [])];
+  $('reps').replaceChildren(el('thead', {}, el('tr', {}, ...['Rep', ...cols.map(c => c[0])].map(h => el('th', {text: h})))), el('tbody', {}, ...R.map((q, i) => el('tr', {'aria-selected': i === rep}, el('td', {}, el('button', {text: '▶ ' + q.n, 'aria-label': 'Replay rep ' + q.n, onclick: () => { pick(i); cv.scrollIntoView({block: 'nearest'}); }})), ...cols.map(c => el('td', {text: c[1](q)}))))));
+  speedChart(); pathChart(); $('angHead').textContent = Jn + ' angle'; $('angNone').textContent = P ? '' : 'Film from the side to measure joint angles.'; $('angles').style.display = P ? '' : 'none';
+  if (P) timeChart('angles', [{name: J, v: P[J], c: 'var(--up)'}], {min: 30, max: 190, deg: true, dots: R.map(q => S.lift === 'deadlift' ? q.s : q.iLow)});
+}
+function compareTab(R) {
+  const P = res.pose, box = $('cmp'); if (!pair || !P || P.view === 'front') { $('cmpHead').textContent = 'Compare two reps'; box.replaceChildren(el('p', {class: 'note', text: !pair ? 'This needs a set with at least two reps.' : 'This needs a side view with the lifter’s body in the shot.'})); return; }
+  const [a, b] = pair.map(k => R[k]), G = biggestGap(res, a, b, S.lift), J = S.lift === 'bench' ? 'elbow' : 'knee', sel = (k, id) => { const s = el('select', {id}, ...R.map((q, i) => el('option', {value: i, text: `Rep ${q.n}${q.score == null ? '' : ', score ' + q.score}`}))); s.value = pair[k]; s.onchange = () => { pair[k] = +s.value; if (pair[0] === pair[1]) pair[1 - k] = pair[k] ? 0 : 1; render(); paint(); }; return s; };
+  const part = {hip: 'Hips', knee: 'Knees', shoulder: 'Shoulders', elbow: 'Elbow', wrist: 'Hands'}, c = G && Math.round(G.d * 100), when = G && (G.u < .97 ? `${Math.round(G.u * 100)}% of the way down` : G.u > 1.03 ? `${Math.round((G.u - 1) * 100)}% of the way up` : S.lift === 'deadlift' ? 'off the floor' : 'at the bottom');
+  const dir = G && [Math.abs(G.dy) > .01 ? `${Math.round(Math.abs(G.dy) * 100)} cm ${G.dy > 0 ? 'higher' : 'lower'}` : '', Math.abs(G.dx) > .01 ? `${Math.round(Math.abs(G.dx) * 100)} cm further ${G.dx > 0 ? (S.lift === 'bench' ? 'toward the head' : 'forward') : (S.lift === 'bench' ? 'toward the feet' : 'back')}` : ''].filter(Boolean).join(' and ');
+  $('cmpHead').textContent = c < 3 ? 'These reps match closely' : `Biggest gap: ${part[G.k].toLowerCase()}, ${c} cm`;
+  const key = (col, t) => { const i = el('i'); i.style.background = col; return el('span', {}, i, t); }, ang = (q, i) => `${J} ${Math.round(P[J][i])}°`;
+  box.replaceChildren(el('div', {class: 'figs', style: 'margin:10px 0'}, el('label', {class: 'f'}, 'Rep on the video', sel(0, 'cmpA')), el('label', {class: 'f'}, 'White ghost', sel(1, 'cmpB'))), el('div', {class: 'key'}, key('var(--good)', `Rep ${a.n}, ${ang(a, G.i)}`), key('#fff', `Rep ${b.n}, ${ang(b, G.j)}`), key('#ff3b3b', 'Biggest gap')),
+    el('div', {class: 'stack'}, el('p', {text: `Same moment in both reps, ${when}, lined up at the ${{squat: 'ankle', bench: 'shoulder', deadlift: 'bar'}[S.lift]}.`}), el('p', {text: dir ? `On rep ${a.n} the ${part[G.k].toLowerCase()} sit ${dir} than on rep ${b.n}.`.replace('the elbow sit', 'the elbow sits') : `There is no real difference in position between rep ${a.n} and rep ${b.n}.`}), el('p', {text: `Rep ${a.n} moved at ${fmt(a.mcv)} m/s and rep ${b.n} at ${fmt(b.mcv)} m/s.`}), el('button', {class: 'go', text: 'See it on the video', onclick: () => { $('showGhost').checked = true; rep = pair[0]; jump(G.i); }})));
+}
+function maxTab(R, r, o) {
+  const M = res.maxes, last = res.last, rpe = o.rpe ?? last.rpe, rir = Math.max(0, 10 - rpe), low = rpe <= 5, fig = (k, v, u, s) => el('div', {}, el('div', {text: k}), el('div', {class: 'big'}, v, el('small', {text: u ? ' ' + u : ''})), el('div', {class: 's', text: s}));
+  $('effort').textContent = `${S.load} ${S.unit} for ${R.length}, ` + (low ? 'five or more left' : rir < .5 ? 'nothing left' : `about ${rir} left`);
+  $('nums').replaceChildren(fig('Estimated 1RM', String(round(M.one)), S.unit, easy(M) ? `likely ${round(M.low)} or more` : `likely ${round(M.low)} to ${round(M.high)}`), fig(o.rpe ? 'Your RPE' : 'Estimated RPE', low ? '≤5' : String(rpe), '', o.rpe ? `speed suggests ${last.rpe <= 5 ? '5 or less' : last.rpe}` : o.cal ? `from your ${o.cal.n} logged sets` : 'give or take 1'));
+  if (M.rough && !o.rpe) $('nums').append(el('p', {class: 'note', style: 'grid-column:1/-1', text: 'This set was well short of failure, so these are rough. A set at RPE 7 or harder gives a better estimate.'}));
+  maxRows(M);
 }
 const win = () => { const R = res.reps; return [Math.max(0, Math.min(...R.map(q => q.d0 ?? q.s)) - Math.round(res.fs * .6)), Math.min(res.n - 1, R.at(-1).e + Math.round(res.fs * .6))]; };
 const nice = (a, b, n) => { const raw = (b - a) / n, p = 10 ** Math.floor(Math.log10(raw)), s = [1, 2, 5, 10].map(k => k * p).find(k => k >= raw), out = []; for (let v = Math.ceil(a / s) * s; v <= b + 1e-9; v += s) out.push(Math.round(v * 1e6) / 1e6); return out; };
 function timeChart(id, series, o) {
   const s = $(id), W = s.clientWidth || 600, H = +s.getAttribute('height'), l = 42, r = 8, t = 12, b = 26, [i0, i1] = win(); s.replaceChildren();
   const X = i => l + (i - i0) / (i1 - i0) * (W - l - r), Y = v => t + (o.max - v) / (o.max - o.min) * (H - t - b);
-  for (const q of res.reps) { const box = (a, c, fill, op) => sv(s, 'rect', {x: X(a), y: t, width: Math.max(0, X(c) - X(a)), height: H - t - b, fill, opacity: op}); box(q.s, q.e, 'var(--up)', .1); if (q.pause > 0) box(q.d1, q.s, 'var(--dim)', .2); for (const h of q.holds) box(h.i0, h.i1, 'var(--dim)', .2); sv(s, 'text', {x: X((q.s + q.e) / 2), y: t + 12, 'text-anchor': 'middle'}, W / res.reps.length > 90 ? 'Rep ' + q.n : q.n); }
+  for (const q of res.reps) { const box = (a, c, fill, op) => sv(s, 'rect', {x: X(a), y: t, width: Math.max(0, X(c) - X(a)), height: H - t - b, fill, opacity: op}); box(q.s, q.e, 'var(--up)', .1); if (S.paused) { if (q.pause > 0 && S.lift !== 'deadlift') box(q.d1, q.s, 'var(--dim)', .2); for (const h of q.holds) box(h.i0, h.i1, 'var(--dim)', .2); } sv(s, 'text', {x: X((q.s + q.e) / 2), y: t + 12, 'text-anchor': 'middle'}, W / res.reps.length > 90 ? 'Rep ' + q.n : q.n); }
   for (const v of nice(o.min, o.max, o.deg ? 4 : 7)) { sv(s, 'line', {x1: l, x2: W - r, y1: Y(v), y2: Y(v), stroke: 'var(--line)', 'stroke-width': v === 0 ? 1.5 : 1}); sv(s, 'text', {x: l - 7, y: Y(v) + 4, 'text-anchor': 'end'}, v + (o.deg ? '°' : '')); }
   const T = i => i / res.fs; for (const v of nice(0, (i1 - i0) / res.fs, Math.max(3, W / 110))) sv(s, 'text', {x: X(i0 + v * res.fs), y: H - 6, 'text-anchor': 'middle'}, v + ' s');
   for (const q of series) { let d = ''; for (let i = i0; i <= i1; i++) d += (i > i0 ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(Math.max(o.min, Math.min(o.max, q.v[i]))).toFixed(1); sv(s, 'path', {d, fill: 'none', stroke: q.c, 'stroke-width': 2, 'stroke-linejoin': 'round'}); }
+  for (const i of o.dots || []) { const q = series[0].v[i]; sv(s, 'circle', {cx: X(i), cy: Y(q), r: 5, fill: '#fff'}); sv(s, 'text', {x: X(i), y: Y(q) + 20, 'text-anchor': 'middle'}, Math.round(q) + '°').style.fill = '#fff'; }
   const hl = sv(s, 'line', {class: 'head-line', y1: t, y2: H - b, stroke: 'var(--ink)', 'stroke-width': 1.5}); hl._x = tt => { const i = (tt - res.t0) * res.fs; return i < i0 || i > i1 ? null : X(i); };
   const cr = sv(s, 'line', {y1: t, y2: H - b, stroke: 'var(--dim)', visibility: 'hidden'}), hit = sv(s, 'rect', {x: l, y: 0, width: W - l - r, height: H, fill: 'transparent', class: 'hit'});
   const ix = e => Math.round(i0 + Math.min(1, Math.max(0, (e.clientX - s.getBoundingClientRect().left - l) / (W - l - r))) * (i1 - i0));
@@ -320,7 +425,7 @@ function timeChart(id, series, o) {
 }
 function speedChart() { const [a, b] = win(); let lo = 0, hi = 0; for (let i = a; i <= b; i++) { lo = Math.min(lo, res.v[i]); hi = Math.max(hi, res.v[i]); } timeChart('speed', [{name: 'bar speed, up is positive', v: res.v, c: 'var(--up)'}], {min: lo * 1.08, max: hi * 1.18}); }
 function pathChart() {
-  const s = $('path'), W = s.clientWidth || 500, H = 360, R = res.reps, n = R.length, show = R.slice(Math.max(0, Math.min(rep - 2, n - Math.floor(W / 78)))).slice(0, Math.max(1, Math.floor(W / 78))), cw = W / show.length; s.replaceChildren();
+  const s = $('path'), W = s.clientWidth || 500, H = 340, R = res.reps, n = R.length, show = R.slice(Math.max(0, Math.min(rep - 2, n - Math.floor(W / 78)))).slice(0, Math.max(1, Math.floor(W / 78))), cw = W / show.length; s.replaceChildren();
   const rom = Math.max(...R.map(q => q.rom)), dir = res.pose?.face || 1; let wide = 0;
   for (const q of show) for (let i = q.d0 ?? q.s; i <= q.e; i++) wide = Math.max(wide, Math.abs(res.x[i] - res.x[q.s]));
   const k = Math.min((H - 64) / rom, (cw - 14) / 2 / Math.max(.05, wide)); // one scale both ways
@@ -337,24 +442,12 @@ function pathChart() {
   const q = R[rep], fb = S.lift === 'bench' ? ['toward the head', 'toward the feet'] : ['forward', 'back'];
   $('pathNote').textContent = `Rep ${q.n}: the bar moves within ${fmt(q.xRange * 100, 1)} cm front to back and finishes ${fmt(Math.abs(q.xNet) * 100, 1)} cm ${q.xNet >= 0 ? fb[0] : fb[1]} of where the drive began.` + (q.stick ? ` The dot marks the sticking point, ${Math.round(q.stick.height * 100)}% of the way up at ${fmt(q.stick.v)} m/s.` : ' No clear sticking point.') + (show.length < n ? ` Showing ${show.length} of ${n} reps.` : '');
 }
-function pauseRows(timed, hit) {
-  const P = S.pauseT, max = Math.max(P * 1.4, .5, ...timed.map(q => q.pause)), where = {squat: 'at the bottom', bench: 'on the chest', deadlift: 'on the floor'}[S.lift];
-  const holds = res.reps.flatMap(q => q.holds.map(h => [q, h]));
-  $('pauseNote').textContent = !timed.length ? `No stops ${where} to time in this set.` : `Time the bar stays still ${where}. ` + (hit.length === timed.length ? `Every rep reached ${P} s.` : hit.length ? `${timed.length - hit.length} ${timed.length - hit.length === 1 ? 'rep was' : 'reps were'} cut short of ${P} s.` : `No rep reached ${P} s.`);
-  const kids = timed.map(q => el('div', {class: 'row'}, el('span', {text: 'Rep ' + q.n}), (() => { const t = el('div', {class: 'trk'}), b = el('b'), u = el('u'); b.style.width = q.pause / max * 100 + '%'; u.style.left = P / max * 100 + '%'; t.append(b, u); return t; })(),
-    el('div', {}, el('strong', {text: fmt(q.pause) + ' s'}), el('span', {class: 'r', text: pauseKind(q.pause)}))));
-  if (timed.length) kids.push(el('p', {class: 'note', text: `Dashed line: your ${P} s target.`}));
-  const moved = timed.filter(q => q.pause >= .3 && q.drift > .015); if (S.lift !== 'deadlift' && timed.some(q => q.pause >= .3)) kids.push(el('p', {class: 'note', style: 'margin-top:10px', text: moved.length ? `The bar drifted during the pause on rep ${moved.map(q => `${q.n} (${fmt(q.drift * 100, 1)} cm)`).join(', ')}. Sinking or heaving there can cost the lift.` : 'The bar stayed still through the pauses, moving 1.5 cm or less.'}));
-  for (const [q, h] of holds) kids.push(el('p', {class: 'note', style: 'margin-top:10px', text: `Rep ${q.n} also stopped for ${fmt(h.dur)} s on the way up, ${Math.round(h.height * 100)}% of the way to lockout.`}));
+function pauseRows(R) {
+  const T = S.count, held = R.map(q => heldFor(q, S.lift)), max = Math.max(T * 1.3, ...held), hit = held.filter(h => h >= T - .15).length, where = {squat: 'at the bottom', bench: 'on the chest', deadlift: 'partway up'}[S.lift];
+  $('pauseNote').textContent = `Time the bar stays still ${where}. ` + (hit === R.length ? `Every rep held the ${T} count.` : hit ? `${hit} of ${R.length} reps held the ${T} count.` : `No rep held the ${T} count.`);
+  const kids = R.map((q, k) => { const t = el('div', {class: 'trk'}), b = el('b'), u = el('u'); b.style.width = held[k] / max * 100 + '%'; u.style.left = T / max * 100 + '%'; t.append(b, u); return el('div', {class: 'row'}, el('span', {text: 'Rep ' + q.n}), t, el('div', {}, el('strong', {text: held[k] ? fmt(held[k]) + ' s' : 'None'}), el('span', {class: 'r', text: held[k] >= T - .15 ? 'Held it' : 'Too short'}))); });
+  const moved = S.lift === 'deadlift' ? [] : R.filter(q => q.pause >= .3 && q.drift > .015); if (moved.length) kids.push(el('p', {class: 'note', style: 'margin-top:10px', text: `The bar drifted during the pause on rep ${moved.map(q => `${q.n} (${fmt(q.drift * 100, 1)} cm)`).join(', ')}. Sinking or heaving there can cost the lift.`}));
   $('pauses').replaceChildren(...kids);
-}
-function body(r, o) {
-  const P = res.pose, list = checks(res, r, o), word = {good: 'Good', close: 'Borderline', fix: 'Work on this'};
-  $('bodyNote').textContent = !P ? 'No body points for this set.' : P.view === 'front' ? 'Film from the side for joint angles and position checks.' : `Rep ${r.n}, measured on the ${P.side} side` + (P.view === 'angled' ? '. The camera is at an angle, so joint angles are approximate.' : '.');
-  $('checks').replaceChildren(...list.map(c => el('div', {class: 'check'}, el('strong', {text: c.name}), el('button', {text: 'See it', 'aria-label': 'See ' + c.name + ' in the video', onclick: () => jump(c.i)}), el('div', {style: 'grid-column:1/-1'}, c.value, c.state !== 'info' ? el('span', {class: 'tag ' + c.state, text: '  ' + word[c.state]}) : ''), el('p', {text: c.note}))));
-  const A = P && P.view !== 'front'; $('angles').style.display = A ? '' : 'none'; if (!A) return $('angKey').replaceChildren();
-  const ser = S.lift === 'bench' ? [{name: 'elbow', v: P.elbow, c: 'var(--down)'}] : [{name: 'knee', v: P.knee, c: 'var(--down)'}, {name: 'hip', v: P.hip, c: 'var(--up)'}];
-  $('angKey').replaceChildren(...ser.map(q => { const i = el('i'); i.style.background = q.c; return el('span', {}, i, q.name[0].toUpperCase() + q.name.slice(1) + ' angle'); })); timeChart('angles', ser, {min: 20, max: 190, deg: true});
 }
 function maxRows(M) {
   const T = +$('target').value, rows = M.table.map(q => { const f = pctOfMax(q.reps + 10 - T); return {n: q.reps, v: M.one * f, lo: M.low * f, hi: M.high * f}; }), top = rows[0].hi;
@@ -384,13 +477,51 @@ function logView(o) {
   $('profile').replaceChildren(p ? el('p', {style: 'margin-bottom:14px', text: `Load and speed across ${p.n} ${LIFTS[S.lift].name.toLowerCase()} sets point to a 1RM of ${w(p.one)}.`}) : '');
   $('log').replaceChildren(...(mine.length ? [el('thead', {}, el('tr', {}, ...['Date', 'Set', 'Last rep', 'RPE', '1RM', ''].map(t => el('th', {text: t})))), el('tbody', {}, ...mine.slice(0, 40).map(s => el('tr', {}, ...[new Date(s.at).toLocaleDateString(undefined, {day: 'numeric', month: 'short'}), `${w(s.kg)} × ${s.reps}`, fmt(s.lastV) + ' m/s', s.myRpe ? s.myRpe + ' (yours)' : s.rpe, w(s.oneKg)].map(t => el('td', {text: t})), el('td', {}, el('button', {text: 'Remove', onclick: () => remove(s)})))))] : []));
 }
+// ---------- saving files ----------
+let dl = null; window.claude?.use?.('downloads').then(d => { dl = d; }).catch(() => {});
+async function saveFile(name, blob) {
+  if (dl) return dl.save({filename: name, data: blob});
+  if (window.claude) throw Error('Saving isn’t available in this view. Open the page in a browser on claude.ai.');
+  const f = new File([blob], name, {type: blob.type}); if (matchMedia('(pointer:coarse)').matches && navigator.canShare?.({files: [f]})) return navigator.share({files: [f]});
+  const u = URL.createObjectURL(blob), a = el('a', {href: u, download: name}); a.click(); setTimeout(() => URL.revokeObjectURL(u), 60000);
+}
 $('csv').onclick = async () => {
   const rows = [['time_s', 'height_m', 'forward_m', 'speed_m_s', 'rep', ...(res.pose ? ['knee_deg', 'hip_deg', 'elbow_deg', 'torso_lean_deg'] : [])]], P = res.pose, d = P?.face || 1;
   for (let i = 0; i < res.n; i++) rows.push([(i / res.fs).toFixed(3), (res.y[i] - res.y[0]).toFixed(4), ((res.x[i] - res.x[0]) * d).toFixed(4), res.v[i].toFixed(4), res.reps.find(q => i >= (q.d0 ?? q.s) && i <= q.e)?.n ?? '', ...(P ? [P.knee, P.hip, P.elbow, P.lean].map(a => a[i].toFixed(1)) : [])]);
-  try { await dl.save({filename: `${S.lift}-${S.load}${S.unit}.csv`, data: new Blob([rows.map(r => r.join(',')).join('\n')], {type: 'text/csv'})}); } catch {}
+  try { await saveFile(`${S.lift}-${S.load}${S.unit}.csv`, new Blob([rows.map(r => r.join(',')).join('\n')], {type: 'text/csv'})); } catch {}
 };
-let dl = null;
-window.claude?.use?.('downloads').then(d => { dl = d; $('csv').hidden = !d; }).catch(() => {});
+
+// ---------- saving the video ----------
+let exporting = null, made = null, exSpan = 'all', exUrl = null;
+// Tall clips get the panel beside them, wide clips get it above.
+function layout(panel) {
+  const w = cv.width, h = cv.height, top = h / w < 1.1, pw = !panel ? 0 : top ? w : h * SIDE.w / SIDE.h, ph = panel && top ? w * TOP.h / TOP.w : 0, W = top ? w : w + pw, H = h + ph, long = Math.max(W, H);
+  const k = Math.min(1920, Math.max(1280, Math.max(vid.videoWidth || 0, vid.videoHeight || 0) / Math.max(w, h) * long)) / long, even = v => Math.max(2, Math.round(v * k / 2) * 2);
+  return {top, k, pw, ph, W: even(W), H: even(H)};
+}
+function compose(ctx, L, src, t) {
+  const on = raw.sample || t >= raw.start - .05 && t <= raw.end + .05; ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#211f2a'; ctx.fillRect(0, 0, L.W, L.H);
+  ctx.setTransform(L.k, 0, 0, L.k, 0, L.ph * L.k); ctx.save(); ctx.beginPath(); ctx.rect(0, 0, cv.width, cv.height); ctx.clip(); onto(ctx, () => { backdrop(src); if (on) overlay(t); }); ctx.restore();
+  ctx.setTransform(1, 0, 0, 1, 0, 0); if (L.pw) drawPanel(ctx, coach(Math.min(raw.end, Math.max(raw.start, t)), !on), L.top ? 0 : cv.width * L.k, 0, L.top ? L.W : L.W - cv.width * L.k, L.top);
+}
+const exReset = () => { if (exUrl) URL.revokeObjectURL(exUrl); exUrl = made = null; $('exVid').hidden = true; $('exVid').removeAttribute('src'); $('exSave').hidden = $('exProg').hidden = true; $('exOpt').hidden = false; $('exSay').textContent = ''; $('exClose').textContent = 'Close'; };
+$('export').onclick = () => { if (!res?.reps?.length || busy) return; pause(); exReset(); $('exSpan').hidden = isSample; $('exNote').textContent = `Saves what is switched on under the video${isSample ? '. The sample has no sound' : ', with the original sound'}.`; $('dlg').showModal(); };
+$('exSpan').onclick = e => { const v = e.target.dataset.v; if (!v) return; exSpan = v; for (const b of $('exSpan').children) b.setAttribute('aria-pressed', b.dataset.v === v); };
+$('exGo').onclick = async () => {
+  const ac = exporting = new AbortController(), L = layout($('exPanel').checked), whole = isSample || exSpan === 'all'; $('exOpt').hidden = true; $('exProg').hidden = false; $('exProg').value = 0; $('exClose').textContent = 'Stop'; $('exSay').textContent = 'Starting…';
+  try {
+    const {makeVideo} = await import('./export.js'); await Promise.all(FONTS.map(f => document.fonts.load(f).catch(() => {}))); const w0 = performance.now();
+    made = await makeVideo({file: isSample ? null : clip, width: L.W, height: L.H, from: whole && !isSample ? null : raw.start, to: raw.end, signal: ac.signal, draw: (c, src, t) => compose(c, L, src, t),
+      onProgress: p => { $('exProg').value = p; const left = (performance.now() - w0) / 1000 * (1 - p) / p; $('exSay').textContent = `Making the video, ${Math.round(p * 100)}%` + (p > .05 ? `, about ${left < 60 ? Math.ceil(left) + ' s' : Math.ceil(left / 60) + ' min'} left. Keep this open.` : ''); }});
+    if (ac.signal.aborted) throw Error('stopped');
+    exUrl = URL.createObjectURL(made.blob); $('exVid').src = exUrl; $('exVid').hidden = $('exSave').hidden = false; $('exProg').hidden = true;
+    $('exSay').textContent = `Ready, ${(made.blob.size / 1e6).toFixed(1)} MB.` + (made.sound === 'lost' ? ' This browser couldn’t keep the sound. Try Chrome or Safari.' : made.sound === 'none' && !isSample ? ' The original has no sound.' : '');
+  } catch (e) { exReset(); if (!ac.signal.aborted) { console.error(e); $('exSay').textContent = e.message || 'The video could not be made.'; } }
+  finally { $('exClose').textContent = 'Close'; exporting = null; }
+};
+$('exSave').onclick = async () => { try { await saveFile(`${S.lift}-${S.load}${S.unit}-tracked.${made.ext}`, made.blob); } catch (e) { if (!['declined'].includes(e.code) && e.name !== 'AbortError') $('exSay').textContent = e.code === 'too_large' ? 'That file is too big to save here. Choose “Just the set”.' : e.message || 'The video was not saved. Try again.'; } };
+$('exClose').onclick = () => { if (exporting) exporting.abort(); else $('dlg').close(); }; $('dlg').oncancel = e => { if (exporting) { e.preventDefault(); exporting.abort(); } }; $('dlg').onclose = exReset;
+
 (async () => {
   const u = await window.claude?.use?.('user'), db = await window.claude?.use?.('db'); if (!u || !db) return; const id = await u.id(); if (!id) return;
   const c = db.collection('data/users/' + id), here = sets; let first = true;
@@ -399,7 +530,8 @@ window.claude?.use?.('downloads').then(d => { dl = d; $('csv').hidden = !d; }).c
     recompute(); }, () => {});
 })().catch(() => {});
 
-function showSample() { pause(); guessNo++; setup = null; isSample = true; raw = sampleSet(); rep = 0; saved = false; Object.assign(S, {lift: 'squat', unit: 'kg', load: 160, pauseT: .8, barW: 20, collars: true, plateMm: 450, slow: 1}); $('myRpe').value = ''; fitCanvas(raw.W, raw.H); showSettings(); mode('results'); recompute(); go(vtOf(res.reps[0].iLow)); }
+function showSample() { pause(); guessNo++; setup = null; isSample = true; raw = sampleSet(); rep = 1; pair = null; saved = false; Object.assign(S, {lift: 'squat', unit: 'kg', load: 160, paused: false, count: 1, barW: 20, collars: true, plateMm: 450, slow: 1}); $('myRpe').value = ''; fitCanvas(raw.W, raw.H); showSettings(); mode('results'); recompute(); go(vtOf(res.reps[1].iLow)); }
 $('sampleBtn').onclick = async () => { if (busy) { stopRun = true; await runDone; } showSample(); };
-let wid = 0; const ro = new ResizeObserver(() => { const w = $('speed').clientWidth + $('barbell').clientWidth; if (w !== wid) { wid = w; drawBarbell(); if (res?.reps?.length && !$('results').hidden) { speedChart(); pathChart(); body(res.reps[rep], opts()); paint(); } } }); ro.observe(document.body);
-showSample(); document.fonts?.ready.then(paint);
+let wid = 0; const ro = new ResizeObserver(() => { const w = $('results').clientWidth + $('barbell').clientWidth * 2 + pc.clientWidth; if (w !== wid) { wid = w; drawBarbell(); if (res?.reps?.length && !$('results').hidden) { if (tab === 'reps') render(); paint(); } } }); ro.observe(document.body);
+showSample(); Promise.all(FONTS.map(f => document.fonts.load(f))).then(paint, () => {});
+$('setBox').addEventListener('toggle', drawBarbell);

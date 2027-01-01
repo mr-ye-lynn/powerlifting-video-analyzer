@@ -228,32 +228,115 @@ function poseAtRep(P, r, o, y, x) {
   }
   return out;
 }
-// Plain-language checks for one rep.
+// ---------- coaching ----------
+// How long the bar was held where this lift is paused: the bottom, the chest, or partway up a deadlift.
+export const heldFor = (r, lift) => lift === 'deadlift' ? Math.max(0, ...r.holds.map(h => h.dur)) : r.pause ?? 0;
+const tenth = t => Math.round(t * 10) / 10; // grade the number people see
+const grade = (v, good, close) => v >= good ? 'good' : v >= close ? 'close' : 'fix';
+/* Checks for one rep: {name, value, state: good|close|fix|info, i: the moment it is settled, tip, note}.
+   Body checks need a side view. 'info' is shown but never scored. o.paused and o.count add the pause check. */
 export function checks(res, r, o) {
-  const q = r.pose, P = res.pose, out = [], cm = v => Math.abs(v * 100).toFixed(0) + ' cm', deg = v => v.toFixed(0) + '°';
-  const add = (name, value, state, note, i) => out.push({name, value, state, note, i});
-  if (!q || P.view === 'front') return out;
+  const q = r.pose, P = res.pose, body = q && P.view !== 'front', out = [], {x, y, v, fs} = res;
+  const cm = m => Math.abs(m * 100).toFixed(0) + ' cm', deg = a => a.toFixed(0) + '°', sec = t => t.toFixed(1) + ' s';
+  const add = (name, value, state, i, tip, note) => out.push({name, value, state, i, tip, note});
+  const d0 = r.d0 ?? r.s, span = (a, b, f) => { let p = Infinity, m = -Infinity; for (let i = a; i <= b; i++) { p = Math.min(p, f(i)); m = Math.max(m, f(i)); } return m - p; };
+  const tall = (name, i, tip) => add(name, 'knee ' + deg(P.knee[i]), P.knee[i] > 160 && P.hip[i] > 155 ? 'good' : P.knee[i] > 150 && P.hip[i] > 145 ? 'close' : 'fix', i, tip, 'Knees and hips should be close to straight. Baggy clothing lowers this reading.');
+  const lower = () => r.tDown != null && add('Lowering time', sec(r.tDown), grade(tenth(r.tDown), 1, .7), r.d1, `Lower slower: ${sec(r.tDown)} down, aim for 1 to 2 s`, 'A controlled descent takes at least a second.');
+  const pause = () => { if (!o.paused) return; const h = tenth(heldFor(r, o.lift)); add(`Pause, ${o.count} count`, h ? sec(h) : 'none', grade(h, o.count - .15, o.count * .7), o.lift === 'deadlift' ? r.e : r.s, h ? `Hold longer: ${sec(h)}, aim for a ${o.count} count` : `No pause found, aim for a ${o.count} count`, 'One count is one second with the bar still.'); };
+  const sink = () => { let d = 0, top = y[r.s]; for (let i = r.s; i <= r.e; i++) { top = Math.max(top, y[i]); d = Math.max(d, top - y[i]); } add('Bar keeps rising', d < .005 ? 'yes' : 'sinks ' + (d * 100).toFixed(1) + ' cm', grade(-d, -.01, -.02), r.e, 'Keep driving: the bar sank on the way up', 'Downward movement before lockout fails the lift in competition.'); };
+  const feet = () => { if (P.p.toe.conf < .5) return; const m = span(d0, r.e, i => (P.p.heel.x[i] + P.p.toe.x[i]) / 2); add('Feet stay still', cm(m), grade(-m, -.04, -.07), r.e, 'Plant your feet: they shifted ' + cm(m), 'How far the foot moves during the rep.'); };
+  const path = () => { const m = span(r.s, r.e, i => x[i]); add('Bar path straight', cm(m) + ' drift', grade(-m, -.06, -.1), r.e, `Keep the bar path straight: it drifted ${cm(m)}`, 'Forward and back movement on the way up.'); };
+  const foot = (name, tip) => !P.skew && add(name, cm(q.foot) + (q.foot >= 0 ? ' forward' : ' back'), grade(-Math.abs(q.foot), -.05, -.09), q.footI, tip, 'Distance from the bar to the middle of the foot.');
   if (o.lift === 'squat') {
-    add('Depth', q.depth >= 0 ? cm(q.depth) + ' below' : cm(q.depth) + ' above', q.depth > 0.02 ? 'good' : q.depth > -0.04 ? 'close' : 'fix',
-      'Hip joint against knee joint at the bottom. Judges use the hip crease and the top of the knee, so treat anything within 4 cm as unsettled.', r.iLow);
-    add('Chest position out of the hole', q.leanGain < 1 ? 'Held' : 'Tips ' + deg(q.leanGain), q.leanGain < 6 ? 'good' : q.leanGain < 12 ? 'close' : 'fix',
-      q.leanGain < 6 ? 'Hips and shoulders rise together.' : 'Hips rise faster than the shoulders, which turns the drive into a good morning.', r.s);
-    if (!P.skew) add('Bar over mid-foot', cm(q.foot) + (q.foot >= 0 ? ' forward' : ' back'), Math.abs(q.foot) < 0.05 ? 'good' : Math.abs(q.foot) < 0.09 ? 'close' : 'fix', 'The furthest the bar gets from the middle of the foot during the rep.', q.footI);
-    add('Torso lean at the bottom', deg(q.lean), 'info', 'Measured from vertical. Compare reps with each other, since build and bar position set the baseline.', r.iLow);
-    add('Knee angle at the bottom', deg(q.knee), 'info', 'A straight leg is 180°.', r.iLow);
+    if (body) tall('Starts standing tall', d0, 'Stand fully tall before you descend');
+    lower();
+    if (body) add('Depth', q.depth >= 0 ? cm(q.depth) + ' below' : cm(q.depth) + ' above', grade(q.depth, .02, -.04), r.iLow, 'Go deeper: get the hips clearly below the knees', 'Hip joint against knee joint. Judges use the hip crease and the top of the knee, so within 4 cm is unsettled.');
+    pause();
+    if (body) {
+      add('Chest stays up', q.leanGain < 1 ? 'held' : 'tips ' + deg(q.leanGain), grade(-q.leanGain, -6, -12), Math.round((r.s + r.e) / 2), 'Chest up: the hips rose before the shoulders', 'Extra forward lean in the first half of the drive.');
+      foot('Bar over mid-foot', 'Keep the bar over the middle of your foot'); feet(); path();
+    }
+    sink();
+    if (body) { tall('Finishes standing tall', r.e, 'Finish the rep: lock the hips and knees'); add('Back lean at the bottom', deg(q.lean), 'info', r.iLow, '', 'From vertical. Build and bar position set what is normal for you.'); }
   } else if (o.lift === 'deadlift') {
-    if (q.shoot != null) add('Hips against shoulders off the floor', q.shoot.toFixed(1) + '×', q.shoot < 1.4 ? 'good' : q.shoot < 2 ? 'close' : 'fix',
-      q.shoot < 1.4 ? 'Hips and shoulders leave together.' : 'The hips rise before the bar does. Start with them higher, or push longer before pulling.', q.shootI);
-    if (!P.skew) add('Bar over mid-foot at the start', cm(q.foot) + (q.foot >= 0 ? ' forward' : ' back'), Math.abs(q.foot) < 0.05 ? 'good' : Math.abs(q.foot) < 0.09 ? 'close' : 'fix', 'The bar should break the floor over the middle of the foot.', q.footI);
-    add('Lockout', `knee ${deg(q.lockKnee)}, hip ${deg(q.lockHip)}`, q.lockKnee > 162 && q.lockHip > 160 ? 'good' : q.lockKnee > 152 && q.lockHip > 150 ? 'close' : 'fix', 'Both should approach 180° with the shoulders back. Baggy clothing and plates in front of the body lower this reading.', r.e);
-    add('Torso lean at the start', deg(q.lean), 'info', 'Measured from vertical.', r.s);
+    if (body) {
+      foot('Bar over mid-foot at start', 'Start with the bar over the middle of your foot');
+      if (q.shoot != null) add('Hips rise with the bar', q.shoot.toFixed(1) + '×', grade(-q.shoot, -1.4, -2), q.shootI, 'Hips shot up first: push the floor away for longer', 'Hip rise compared with shoulder rise off the floor.');
+    }
+    pause();
+    if (body) path(); // no foot check: the plates hide the feet
+    sink();
+    if (body) {
+      add('Knees locked', deg(q.lockKnee), grade(q.lockKnee, 162, 152), r.e, 'Lock the knees at the top', 'A straight leg is 180°. Plates in front of the knee lower this reading.');
+      add('Hips locked', deg(q.lockHip), grade(q.lockHip, 160, 150), r.e, 'Finish tall: push the hips through', 'Shoulder, hip and knee in line is 180°.');
+      add('Back lean at the start', deg(q.lean), 'info', r.s, '', 'From vertical.');
+    }
   } else {
-    add('Lockout', 'elbow ' + deg(q.lockElbow), q.lockElbow > 160 ? 'good' : q.lockElbow > 148 ? 'close' : 'fix', 'Elbows should finish close to 180°.', r.e);
-    add('Hips on the bench', q.hipLift < 0.02 ? 'Still' : 'Rise ' + cm(q.hipLift), q.hipLift < 0.03 ? 'good' : q.hipLift < 0.06 ? 'close' : 'fix', 'How far the hips rise during the press. Lifting off the bench is a failed attempt.', r.s);
-    add('Forearm at the chest', deg(q.forearm) + ' off vertical', q.forearm < 12 ? 'good' : q.forearm < 22 ? 'close' : 'fix', 'The wrist should be stacked over the elbow.', r.iLow);
-    add('Touch point', cm(q.touch) + (q.touch >= 0 ? ' below' : ' above') + ' the shoulder', 'info', 'Distance along the body from the shoulder joint to where the bar touches.', r.iLow);
+    if (body) { const a = P.elbow[d0]; add('Starts locked out', deg(a), grade(a, 160, 148), d0, 'Start each rep with the elbows locked', 'Elbow angle before lowering.'); }
+    lower(); pause();
+    if (body) add('Forearm vertical', deg(q.forearm) + ' off', grade(-q.forearm, -12, -22), r.iLow, 'Stack the wrist over the elbow at the chest', 'Forearm angle from vertical when the bar is on the chest.');
+    sink();
+    if (body) {
+      add('Hips stay down', q.hipLift < .02 ? 'still' : 'rise ' + cm(q.hipLift), grade(-q.hipLift, -.03, -.06), r.e, 'Keep your hips on the bench', 'Lifting off the bench fails the attempt.'); feet();
+      add('Elbows locked', deg(q.lockElbow), grade(q.lockElbow, 160, 148), r.e, 'Press all the way to lockout', 'Elbow angle at the top.');
+      add('Touch point', cm(q.touch) + (q.touch >= 0 ? ' below' : ' above'), 'info', r.iLow, '', 'From the shoulder joint, along the body.');
+    }
   }
   return out;
+}
+// Pass = 1, borderline = half, miss = 0. Under four scored checks is too little to grade.
+const PTS = {good: 1, close: .5, fix: 0};
+export const gradable = list => list.filter(c => c.state !== 'info').length >= 4;
+export const score = list => { const s = list.filter(c => c.state !== 'info'); return s.length ? Math.round(100 * mean(s.map(c => PTS[c.state]))) : null; };
+export function tipFor(list) {
+  const c = list.find(c => c.state === 'fix') || list.find(c => c.state === 'close');
+  return c ? {text: c.tip, state: c.state} : list.some(c => c.state === 'good') ? {text: 'Strong rep. Do the next one the same way', state: 'good'} : null;
+}
+export const PHASES = {squat: ['lower', 'bottom', 'drive', 'lockout'], bench: ['lower', 'chest', 'press', 'lockout'], deadlift: ['floor', 'pull', 'lockout', 'lower']};
+export const startOf = (r, lift, fs) => lift === 'deadlift' ? r.d1 ?? Math.max(0, r.s - Math.round(fs * .8)) : r.d0 ?? r.s;
+export function phaseAt(res, r, i, lift) {
+  if (i < startOf(r, lift, res.fs)) return -1;
+  if (lift === 'deadlift') return i < r.s ? 0 : i < r.e ? 1 : res.v[i] < -.05 ? 3 : res.y[i] < res.y[r.s] + r.rom * .15 ? 0 : 2;
+  return i < (r.d1 ?? r.s) ? 0 : i < r.s ? 1 : i < r.e ? 2 : 3;
+}
+// Numbers that change with every frame. at: the joint or pair of joints each one is measured on.
+export function live(res, r, i, o) {
+  const P = res.pose; if (!P || P.view === 'front') return [];
+  const p = P.p, deg = a => Math.round(a) + '°', cm = m => (m >= 0 ? '+' : '−') + Math.abs(m * 100).toFixed(0) + ' cm', mid = (p.heel.x[i] + p.toe.x[i]) / 2;
+  const foot = P.skew ? [] : [{name: 'Bar vs mid-foot', value: cm((res.x[i] - mid) * P.face), state: grade(-Math.abs(res.x[i] - mid), -.05, -.09)}];
+  if (o.lift === 'bench') {
+    const f = Math.atan2(Math.abs(p.wrist.x[i] - p.elbow.x[i]), Math.abs(p.wrist.y[i] - p.elbow.y[i])) * 180 / Math.PI, h = p.hip.y[i] - p.hip.y[r.d0 ?? r.s];
+    return [{name: 'Elbow', value: deg(P.elbow[i]), state: 'good', at: ['elbow']}, {name: 'Forearm off vertical', value: deg(f), state: grade(-f, -12, -22), at: ['elbow', 'wrist']}, {name: 'Hips vs start', value: cm(h), state: grade(-h, -.03, -.06), at: ['hip']}, {name: 'Bar vs shoulder', value: cm((p.shoulder.x[i] - res.x[i]) * P.face), state: 'info'}];
+  }
+  const a = [{name: 'Knee', value: deg(P.knee[i]), state: 'good', at: ['knee']}, {name: 'Back lean', value: deg(P.lean[i]), state: 'good', at: ['shoulder', 'hip']}];
+  const h = p.knee.y[i] - p.hip.y[i];
+  a.push(o.lift === 'squat' ? {name: 'Hip below knee', value: cm(h), state: h > .02 ? 'good' : 'info', at: ['hip']} : {name: 'Hip', value: deg(P.hip[i]), state: 'good', at: ['hip']});
+  return [...a, ...foot];
+}
+// Same moment in two reps, by bar height: 0 to 1 on the way down, 1 to 2 on the way up.
+export function moment(res, r, i, lift) {
+  const {y} = res, part = (a, b) => Math.min(1, Math.max(0, (y[i] - y[a]) / (y[b] - y[a] || 1)));
+  if (lift !== 'deadlift' && r.d0 != null && i < r.d1) return i <= r.d0 ? 0 : part(r.d0, r.d1);
+  return i <= r.s ? 1 : i >= r.e ? 2 : 1 + part(r.s, r.e);
+}
+export function indexAt(res, r, u) {
+  if (u === 1) return r.iLow; const {y} = res, down = u < 1 && r.d0 != null, a = down ? r.d0 : r.s, b = down ? r.d1 : r.e, f = down ? u : Math.max(0, u - 1);
+  let i = a; while (i < b && (y[i] - y[a]) / (y[b] - y[a] || 1) < f) i++; return i;
+}
+// Shift that lines rep b up with rep a: on the planted joint, or on the bar for deadlifts, where plates hide the feet.
+export function shift(res, i, j, lift) { if (lift === 'deadlift') return [res.x[i] - res.x[j], res.y[i] - res.y[j]]; const q = res.pose.p[lift === 'bench' ? 'shoulder' : 'ankle']; return [q.x[i] - q.x[j], q.y[i] - q.y[j]]; }
+// Where rep a strays furthest from rep b.
+export function biggestGap(res, a, b, lift) {
+  const P = res.pose; if (!P || P.view === 'front' || a === b) return null;
+  let best = null;
+  for (let u = lift === 'deadlift' ? 1 : 0; u <= 2; u += .02) {
+    const i = indexAt(res, a, u), j = indexAt(res, b, u), [sx, sy] = shift(res, i, j, lift);
+    for (const k of lift === 'bench' ? ['elbow', 'wrist'] : ['shoulder', 'hip', 'knee']) {
+      const dx = P.p[k].x[i] - P.p[k].x[j] - sx, dy = P.p[k].y[i] - P.p[k].y[j] - sy, d = Math.hypot(dx, dy);
+      if (!best || d > best.d) best = {d, dx: dx * P.face, dy, k, u, i, j};
+    }
+  }
+  return best;
 }
 
 // ---------- log ----------
