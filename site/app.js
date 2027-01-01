@@ -1,7 +1,7 @@
 import {LIFTS, analyze, checks, score, gradable, tipFor, calibrate, profile, loadPlates, pctOfMax, heldFor, maxes, live, phaseAt, startOf, moment, indexAt, shift, biggestGap, PHASES} from './core.js';
 import {Gray, PlateTracker, CameraTracker, findPlate, findShape, findNarrow, follow, followCircles} from './track.js';
 import {openFrames, readFrames} from './frames.js';
-import {findLift, closeUps, addPeople, setSpan, expect, cropFor, pickLifter, link, gripsIn, handBars} from './people.js';
+import {findLift, closeUps, addPeople, setSpan, expect, cropFor, pickLifter, link, gripsIn, handBars, bodyAt, followPerson, torso, usual} from './people.js';
 import {sampleSet} from './sample.js';
 import {C, FONTS, SIDE, TOP, drawPanel} from './panel.js';
 import {$, el, sv, fmt, plural, nice, NAME, KG, showTip, hideTip} from './dom.js';
@@ -18,7 +18,10 @@ let cur = null, old = false, off0 = 0; // the saved lift on screen, whether it w
 const vid = $('vid'), cv = $('cv'), screen = cv.getContext('2d'), pc = $('panel');
 let g = screen; // what the drawing functions below draw on
 const onto = (ctx, fn) => { const was = g; g = ctx; try { fn(); } finally { g = was; } };
-const fitCanvas = (w, h) => { cv.width = w; cv.height = h; cv.style.width = `min(100%, ${(74 * w / h).toFixed(2)}vh)`; };
+const fitCanvas = (w, h) => { cv.width = w; cv.height = h; cv.style.width = `min(100%, ${(74 * w / h).toFixed(2)}vh)`; cv.style.setProperty('--ar', w / h); };
+const calm = matchMedia('(prefers-reduced-motion:reduce)');
+// Bring the video, and the buttons under it, back when its top has scrolled out of sight.
+const showVideo = () => { const s = cv.closest('.stack'); if (s.getBoundingClientRect().top < 0) s.scrollIntoView({block: 'start', behavior: calm.matches ? 'auto' : 'smooth'}); };
 const say = (t, bad) => { $('status').textContent = t; $('status').className = bad ? 'bad' : ''; };
 const step = () => S.unit === 'kg' ? 2.5 : 5;
 
@@ -167,10 +170,20 @@ function paintPanel() {
 }
 pc.onclick = e => { const b = pc.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top, q = hits.find(q => x >= q.x && x <= q.x + q.w && y >= q.y && y <= q.y + q.h); if (q) pick(q.i); };
 
+const sameBody = (a, b) => a && b && Math.hypot(a[34].x - b[34].x, a[34].y - b[34].y) + Math.hypot(a[33].x - b[33].x, a[33].y - b[33].y) < .9 * Math.max(torso(a), torso(b), 1);
+const lifterAt = t => found?.lifter?.some(q => Math.abs(q.t - t) < .8) ? expect(found.lifter, t) : null;
+function boxBody(lm, u, mine) {
+  const q = lm.filter(p => p.v > .3); if (q.length < 6) return; const xs = q.map(p => p.x), ys = q.map(p => p.y), x = Math.max(2, Math.min(...xs) - 12 * u), y = Math.max(2, Math.min(...ys) - 12 * u), w = Math.min(cv.width - 2, Math.max(...xs) + 12 * u) - x, h = Math.min(cv.height - 2, Math.max(...ys) + 12 * u) - y;
+  g.save(); g.lineWidth = 6 * u; g.strokeStyle = '#0b0c0d'; g.strokeRect(x, y, w, h); g.lineWidth = 3 * u; g.strokeStyle = mine ? C.good : '#fff'; if (!mine) g.setLineDash([9 * u, 6 * u]); g.strokeRect(x, y, w, h); g.setLineDash([]);
+  if (mine) { g.font = `600 ${13 * u}px Barlow, Arial, sans-serif`; const t = 'Lifter', tw = g.measureText(t).width + 12 * u; g.fillStyle = C.good; g.fillRect(x - 1.5 * u, y, tw, 19 * u); g.fillStyle = '#16151d'; g.textBaseline = 'middle'; g.textAlign = 'left'; g.fillText(t, x + 4.5 * u, y + 10 * u); } g.restore();
+}
 function drawSetup() {
-  const s = setup; g.drawImage(vid, 0, 0, cv.width, cv.height); const u = cv.width / 500;
+  const s = setup, u = Math.max(cv.width / 500, .9 * cv.width / (cv.clientWidth || 500)); g.drawImage(tapOn === 'lifter' && crowd ? snap : vid, 0, 0, cv.width, cv.height);
+  if (tapOn === 'lifter') { // everyone in this frame, with the lifter marked
+    if (!crowd) return; const lm = picked.person && Math.abs(picked.person.t - crowd.t) < .05 ? picked.person.lm : lifterAt(crowd.t); for (const q of crowd.people) if (!sameBody(q, lm)) boxBody(q, u); if (lm) boxBody(lm, u, true); return;
+  }
   for (const [w, c] of [[6, '#0b0c0d'], [3, '#ffd23e']]) { g.strokeStyle = c; g.lineWidth = w * u; g.beginPath(); if (s.src === 'hands') continue; for (const e of [s, ...(s.twin ? [s.twin] : [])]) { g.moveTo(e.x + e.r * e.k, e.y); g.ellipse(e.x, e.y, e.r * e.k, e.r, 0, 0, 7); } g.moveTo(s.x, s.y - s.r * .2); g.lineTo(s.x, s.y + s.r * .2); g.moveTo(s.x - s.r * .2 * s.k, s.y); g.lineTo(s.x + s.r * .2 * s.k, s.y); g.stroke(); }
-  if (found?.lifter) { const q = expect(found.lifter, tOf('t0')).filter(p => p.v > .3), xs = q.map(p => p.x), ys = q.map(p => p.y); if (q.length > 7) { g.strokeStyle = C.good; g.lineWidth = 3 * u; g.strokeRect(Math.min(...xs) - 12 * u, Math.min(...ys) - 12 * u, Math.max(...xs) - Math.min(...xs) + 24 * u, Math.max(...ys) - Math.min(...ys) + 24 * u); } }
+  const me = lifterAt(tOf('t0')); if (me) boxBody(me, u, true);
   if (s.src !== 'hands') for (const [x, y] of [[s.x + s.r * s.k, s.y], [s.x, s.y + s.r]]) { g.fillStyle = '#ffd23e'; g.strokeStyle = '#0b0c0d'; g.lineWidth = 2 * u; g.beginPath(); g.arc(x, y, 8 * u, 0, 7); g.fill(); g.stroke(); }
 }
 function paint() {
@@ -242,6 +255,8 @@ function getModel(on = () => {}) {
   })().finally(() => { if (loading === job) loading = null; });
   loading = job; return job.p;
 }
+// How many people to look for, and how sure to be (0 to 1). Less sure finds small or half-hidden bodies, and more that aren't there.
+const aim = (runningMode, numPoses, sure = .5) => landmarker.setOptions({runningMode, numPoses, minPoseDetectionConfidence: sure, minPosePresenceConfidence: sure, minTrackingConfidence: sure});
 // Everyone found in a canvas that shows this part of the video, as 33 model points plus neck base and pelvis centre, in cv pixels.
 function bodies(canvas, {x, y, w, h}, still) {
   const out = still ? landmarker.detect(canvas) : landmarker.detectForVideo(canvas, lmClock += 33);
@@ -251,10 +266,12 @@ function bodies(canvas, {x, y, w, h}, still) {
 // ---------- choosing and setting up a video ----------
 const wc = document.createElement('canvas'), wg = wc.getContext('2d', {willReadFrequently: true});
 const grab = () => { wg.drawImage(vid, 0, 0, wc.width, wc.height); return Gray.from(wg.getImageData(0, 0, wc.width, wc.height)); };
-function mode(m) { // 'results' | 'setup' | 'busy'
+function mode(m, tap) { // 'results' | 'setup' | 'busy'
   $('results').hidden = pc.hidden = $('playCtl').hidden = $('layers').hidden = $('export').hidden = m !== 'results'; $('setup').hidden = m !== 'setup'; $('soundChip').hidden = isSample || !!raw?.bare;
-  if (m === 'setup') { setBox(true); tapOn = setup?.src === 'hands' ? 'none' : 'plate'; for (const b of $('tapSeg').children) b.setAttribute('aria-pressed', b.dataset.v === tapOn); tapUi(); } if (m === 'results') setBox(false); $('run').hidden = m !== 'setup' && (isSample || old || m === 'busy'); $('run').className = m === 'setup' ? 'go' : ''; $('run').textContent = m === 'results' ? 'Fix the tracking' : 'Analyze the set';
-  $('cancel').hidden = $('prog').hidden = m !== 'busy'; cv.classList.toggle('setup', m === 'setup'); $('sampleBtn').hidden = isSample;
+  if (m === 'setup') { setBox(true); crowd = null; crowdNo++; tapOn = tap || (setup?.src === 'hands' ? 'none' : 'plate'); for (const b of $('tapSeg').children) b.setAttribute('aria-pressed', b.dataset.v === tapOn); tapUi(); } if (m === 'results') setBox(false); $('run').hidden = m !== 'setup' && (isSample || old || m === 'busy'); $('run').className = m === 'setup' ? 'go' : ''; $('run').textContent = m === 'results' ? 'Fix the tracking' : 'Analyze the set';
+  $('cancel').hidden = $('prog').hidden = m !== 'busy'; cv.classList.toggle('setup', m === 'setup' && tapOn !== 'lifter'); cv.closest('.work').classList.toggle('fix', m === 'setup');
+  // What the app has to say goes next to the buttons it is about.
+  if (m === 'setup') { $('tapSeg').after($('status')); showVideo(); } else if ($('setup').contains($('status'))) $('prog').before($('status')); $('sampleBtn').hidden = isSample;
 }
 $('file').onchange = async () => {
   const f = $('file').files[0]; $('file').value = ''; if (!f) return;
@@ -282,13 +299,13 @@ async function auto() {
   busy = true; stopRun = false; mode('busy'); $('prog').value = 0; let bodyOk = true;
   try {
     say('Looking for the lifter. Meanwhile, set the weight on the bar.');
-    try { await getModel(f => { $('prog').value = f * .2; }); await landmarker.setOptions({runningMode: 'IMAGE', numPoses: 4}); } catch (e) { console.warn(e); bodyOk = false; }
+    try { await getModel(f => { $('prog').value = f * .2; }); await aim('IMAGE', 4); } catch (e) { console.warn(e); bodyOk = false; }
     sink = await openFrames(clip); const D = vid.duration, fps = Math.min(5, 200 / D), N = D * fps, z = Math.min(1, 400 / Math.max(wc.width, wc.height)), c = document.createElement('canvas'), q = c.getContext('2d', {willReadFrequently: true}), full = {x: 0, y: 0, w: cv.width, h: cv.height};
     c.width = Math.round(wc.width * z); c.height = Math.round(wc.height * z); const s = {frames: [], shots: [], k: cv.width / c.width, bars: []};
     let i = 0;
     for await (const f of framesOf(0, D, fps)) {
       if (stopRun) throw Error('stopped'); f.draw(wg, wc.width, wc.height); q.drawImage(wc, 0, 0, c.width, c.height);
-      s.shots.push({t: f.t, g: Gray.from(q.getImageData(0, 0, c.width, c.height), Uint8Array)}); s.frames.push({t: f.t, people: bodyOk ? bodies(wc, full, true) : []});
+      s.fps = fps; s.shots.push({t: f.t, g: Gray.from(q.getImageData(0, 0, c.width, c.height), Uint8Array)}); s.frames.push({t: f.t, people: bodyOk ? bodies(wc, full, true) : []});
       if (i++ % 3 === 0) { g.drawImage(wc, 0, 0, cv.width, cv.height); $('prog').value = .2 + .5 * i / N; await new Promise(r => setTimeout(r)); }
     }
     if (s.shots.length < 8) throw Error('too short');
@@ -306,9 +323,9 @@ async function auto() {
       }
       f = findLift(s.frames, s.bars);
     }
-    const look = async (from, part) => { for (const b of await followCircles(s.shots, async q => { $('prog').value = from + part * q; await new Promise(r => setTimeout(r)); if (stopRun) throw Error('stopped'); }, (gr, k) => findNarrow(gr, gripsIn(tracks, s.frames[k].t).map(q => ({a: {x: q.a.x / s.k, y: q.a.y / s.k}, b: {x: q.b.x / s.k, y: q.b.y / s.k}, L: q.L / s.k}))))) s.bars.push(toCv(b, s.k)); }, tracks = bodyOk ? link(s.frames) : [];
+    const tracks = bodyOk ? link(s.frames) : [];
     if (bodyOk && !f?.sure) { // not a plain side view: look for narrow plates beside the hands, then make do with the hands
-      say('Trying other angles. Meanwhile, set the weight on the bar.'); await look(.7, .3); f = findLift(s.frames, s.bars);
+      say('Trying other angles. Meanwhile, set the weight on the bar.'); s.bars.push(...await narrowBars(s, tracks, async q => { $('prog').value = .7 + .3 * q; await new Promise(r => setTimeout(r)); if (stopRun) throw Error('stopped'); })); f = findLift(s.frames, s.bars);
       if (!f?.sure) { const h = findLift(s.frames, [...s.bars, ...handBars(s.frames)]); if (h?.sure) { f = h; s.bars.push(...handBars(s.frames)); } }
     }
     scan = s; found = f;
@@ -316,11 +333,13 @@ async function auto() {
   busy = false; await useFound(); if (found?.sure && !stopRun) return track();
   mode('setup'); await atStart(); say(!scan ? 'Stopped. Tap the near plate, then press Analyze.' : found ? 'I’m not certain which plate is yours. Tap the middle of the near plate.' : 'I couldn’t find the bar. Tap the middle of the near plate.');
 }
+// Narrow plates, looked for along the line through these people's hands.
+const narrowBars = async (s, tracks, on) => (await followCircles(s.shots, on, (gr, k) => findNarrow(gr, gripsIn(tracks, s.frames[k].t).map(q => ({a: {x: q.a.x / s.k, y: q.a.y / s.k}, b: {x: q.b.x / s.k, y: q.b.y / s.k}, L: q.L / s.k}))))).map(b => toCv(b, s.k));
 const toCv = (b, k) => ({...b, r: b.r * k, path: b.path.map(p => ({...p, x: p.x * k, y: p.y * k}))});
 // Take the trim, lift and plate position from what was found.
 async function useFound(keepPlate) {
   const D = vid.duration, f = found; setup = setup || {x: cv.width / 2, y: cv.height / 2, r: Math.min(cv.width, cv.height) * .15, k: 1, twin: null, src: 'plate', touched: false};
-  if (!f || !f.sure && !picked.plate) return; if (f.lift && !picked.lift && f.lift !== S.lift) { S.lift = f.lift; showSettings(); }
+  if (!f?.bar || !f.sure && !picked.plate) return; if (f.lift && !picked.lift && f.lift !== S.lift) { S.lift = f.lift; showSettings(); }
   if (!picked.trim) { const s = setSpan({...f, lift: S.lift}, D); $('t0').value = Math.floor(s.from / D * 1000); $('t1').value = Math.ceil(s.to / D * 1000); }
   if (!keepPlate || !picked.trim) await plateAtStart();
 }
@@ -333,54 +352,112 @@ async function plateAtStart() {
 // One tap on the plate is enough to find the lifter, the lift and the set again.
 async function fromTap() {
   if (!scan) return; const t = tOf('t0'), k = scan.shots.reduce((a, q, i) => Math.abs(q.t - t) < Math.abs(scan.shots[a].t - t) ? i : a, 0), s = setup;
-  const b = toCv(follow(scan.shots, k, {x: s.x / scan.k, y: s.y / scan.k, r: s.r / scan.k, k: s.k, sc: 9}), scan.k), f = findLift(scan.frames, [b, ...scan.bars], picked.person, true); if (!setup) return;
-  if (!f) { if (!(found?.hold > .6)) found = null; say('Plate set. Trim to your set if the clip is long, then press Analyze.'); return; }
+  const b = toCv(follow(scan.shots, k, {x: s.x / scan.k, y: s.y / scan.k, r: s.r / scan.k, k: s.k, sc: 9}), scan.k), f = withPerson(findLift(scan.frames, [b, ...scan.bars], picked.person, true)); if (!setup) return; picked.path = b.path; // where this plate goes, for when Start moves
+  if (!f?.bar) { if (!picked.person && !(found?.hold > .6)) found = null; say('Plate set. Trim to your set if the clip is long, then press Analyze.'); return; }
   found = f; picked.plate = true; await useFound(); drawSetup(); say(`Found ${{squat: 'a squat', bench: 'a bench press', deadlift: 'a deadlift'}[S.lift]}, ${plural(setSpan({...f, lift: S.lift}, vid.duration).reps, 'rep')}. Change the lift if that’s wrong, then press Analyze.`);
 }
 const tOf = id => vid.duration * $(id).value / 1000;
 let guessNo = 0;
 async function atStart(force) {
-  const no = ++guessNo; if (!setup) return; if (force) setup.touched = false; setup.ready = false;
-  if ((found?.sure || picked.plate) && !setup.touched) await plateAtStart(); else { await seek(tOf('t0')); if (no !== guessNo || !setup) return; if (!setup.touched) { const k = cv.width / wc.width, p = findPlate(grab()); if (p) Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k, k: 1, twin: null}); $('cr').value = setup.r; } }
-  if (no !== guessNo || !setup) return; setup.ready = true; drawSetup(); say('Tap the near plate or the lifter if either is wrong, then press Analyze.');
+  const no = ++guessNo, was = crowdNo; if (!setup) return; if (force) { setup.touched = picked.mine = false; picked.path = null; } setup.ready = false;
+  if ((found?.sure || picked.plate) && !setup.touched) await plateAtStart(); else { await seek(tOf('t0')); if (no !== guessNo || !setup) return; const own = picked.mine && picked.path; if (own?.length) { const t = tOf('t0'), p = own.reduce((a, q) => Math.abs(q.t - t) < Math.abs(a.t - t) ? q : a); if (Math.abs(p.t - t) < .5) { setup.x = p.x; setup.y = p.y; } } else if (!setup.touched) { const k = cv.width / wc.width, p = findPlate(grab()); if (p) Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k, k: 1, twin: null}); $('cr').value = setup.r; } }
+  if (no !== guessNo || !setup) return; setup.ready = true; if (tapOn === 'lifter') { if (crowdNo !== was) return; $('tp').value = $('t0').value; return showPeople(); } drawSetup(); say('Tap the near plate if the outline is wrong, or choose Lifter to pick the person, then press Analyze.');
 }
-let tapOn = 'plate'; $('tapSeg').onclick = e => { const v = e.target.dataset.v; if (!v) return; tapOn = v; for (const b of $('tapSeg').children) b.setAttribute('aria-pressed', b.dataset.v === v); tapUi(); if (v === 'none') useHands(); else if (v === 'plate' && setup?.src === 'hands') { setup.src = 'plate'; if (found?.bar.hands) found = {...found, bar: null}; atStart(true); } };
-function tapUi() { const v = tapOn; $('plateFit').hidden = v !== 'plate'; $('handFit').hidden = v !== 'none'; $('tapNote').textContent = {plate: 'The yellow outline should sit on the rim. Tap a plate, or drag the two dots to fit an oval or edge-on plate.', lifter: 'The green box should be around the person lifting. Tap them if it isn’t.', none: 'Follows the lifter’s hands, for an empty bar or plates out of the shot. Your height sets the scale.'}[v]; }
+let tapOn = 'plate'; $('tapSeg').onclick = e => { const v = e.target.dataset.v; if (!v) return; tapOn = v; cv.classList.toggle('setup', v !== 'lifter'); showVideo(); for (const b of $('tapSeg').children) b.setAttribute('aria-pressed', b.dataset.v === v); tapUi(); if (v === 'lifter') { $('tp').value = picked.person ? picked.person.t / vid.duration * 1000 : $('t0').value; return void showPeople(); } crowdNo++; if (v === 'none') useHands(); else if (v === 'plate' && setup?.src !== 'hands') seek(tOf('t0')).then(() => { if (setup && tapOn === 'plate') { drawSetup(); say('Tap the near plate if the outline is wrong, then press Analyze.'); } }); else if (v === 'plate') { setup.src = 'plate'; if (found?.bar?.hands) found = {...found, bar: null}; atStart(true); } };
+function tapUi() { const v = tapOn; $('plateFit').hidden = v !== 'plate'; $('handFit').hidden = v !== 'none'; $('lifterFit').hidden = v !== 'lifter'; $('tapNote').textContent = {plate: 'The yellow outline should sit on the rim. Tap a plate, or drag the two dots to fit an oval or edge-on plate.', lifter: 'Tap the person lifting. The green box is who will be followed. If they’re hidden here, move the slider to a moment where you can see them. It won’t change your trim.', none: 'Follows the lifter’s hands, for an empty bar or plates out of the shot. Your height sets the scale.'}[v]; }
 // No plate to measure: follow the hands of the lifter already found, or of whoever moves like a lift.
 function useHands() {
-  if (!setup) return; setup.src = 'hands'; setup.twin = null; const f = scan && findLift(scan.frames, handBars(scan.frames), picked.person); if (f) { found = f; picked.plate = true; useFound().then(() => setup?.ready && drawSetup()); say(`Following the hands: ${NAME[f.lift].toLowerCase()}, ${plural(setSpan(f, vid.duration).reps, 'rep')}. Check your height, then press Analyze.`); } else { drawSetup(); say('Check your height and trim to your set, then press Analyze.'); }
+  if (!setup) return; picked.mine = true; setup.src = 'hands'; setup.twin = null; const f = scan && withPerson(findLift(scan.frames, handBars(scan.frames, picked.person ? [picked.person.track] : undefined), picked.person)); if (f?.bar) { found = f; picked.plate = true; useFound().then(() => setup?.ready && drawSetup()); say(`Following the hands: ${NAME[f.lift].toLowerCase()}, ${plural(setSpan(f, vid.duration).reps, 'rep')}. Check your height, then press Analyze.`); } else { seek(tOf('t0')).then(() => { if (setup && tapOn === 'none') drawSetup(); }); say('Check your height and trim to your set, then press Analyze.'); }
 }
-let tmr; $('t0').oninput = () => { picked.trim = true; if (+$('t0').value > +$('t1').value - 10) $('t0').value = +$('t1').value - 10; clearTimeout(tmr); tmr = setTimeout(() => atStart(), 160); if (setup) setup.touched = false; };
+let tmr; $('t0').oninput = () => { picked.trim = true; if (+$('t0').value > +$('t1').value - 10) $('t0').value = +$('t1').value - 10; clearTimeout(tmr); tmr = setTimeout(() => atStart(), 160); if (setup && !picked.mine) setup.touched = false; };
 $('t1').oninput = () => { picked.trim = true; if (+$('t1').value < +$('t0').value + 10) $('t1').value = +$('t0').value + 10; guessNo++; clearTimeout(tmr); tmr = setTimeout(async () => { await seek(tOf('t1')); if (setup) { g.drawImage(vid, 0, 0, cv.width, cv.height); } }, 120); };
-$('t1').onchange = () => { clearTimeout(tmr); tmr = setTimeout(async () => { await seek(tOf('t0')); if (setup) { setup.ready = true; drawSetup(); } }, 1200); };
+$('t1').onchange = () => { clearTimeout(tmr); tmr = setTimeout(async () => { if (tapOn === 'lifter') return showPeople(); await seek(tOf('t0')); if (setup) { setup.ready = true; drawSetup(); } }, 1200); };
 $('cr').oninput = () => { setup.r = +$('cr').value; setup.twin = null; setup.touched = true; drawSetup(); }; $('find').onclick = () => atStart(true);
 const at = e => { const b = cv.getBoundingClientRect(); return [(e.clientX - b.left) * cv.width / b.width, (e.clientY - b.top) * cv.height / b.height, cv.width / b.width]; };
 let drag = null;
-cv.addEventListener('pointerdown', e => { if (!setup?.ready) return; const [x, y, k] = at(e), s = setup; if (tapOn === 'lifter') return tapLifter(x, y); if (tapOn === 'none') return; drag = Math.hypot(x - s.x, y - s.y - s.r) < 24 * k ? {size: true} : Math.hypot(x - s.x - s.r * s.k, y - s.y) < 24 * k ? {wide: true} : Math.hypot(x - s.x, y - s.y) < s.r + 8 * k ? {dx: s.x - x, dy: s.y - y, tap: [x, y, k]} : {dx: 0, dy: 0, tap: [x, y, k]}; cv.setPointerCapture(e.pointerId); move(e); });
-const move = e => { if (!drag || !setup) return; const [x, y] = at(e), s = setup; s.touched = true; if (drag.size) { s.r = Math.max(8, Math.hypot(x - s.x, y - s.y)); $('cr').value = s.r; } else if (drag.wide) s.k = Math.min(1, Math.max(.08, Math.abs(x - s.x) / s.r)); else { s.twin = null; s.x = x + drag.dx; s.y = y + drag.dy; } drawSetup(); };
+cv.addEventListener('pointerdown', e => { if (!setup) return; const [x, y, k] = at(e), s = setup; if (!s.ready || tapOn === 'lifter') return; if (tapOn === 'none') return; drag = Math.hypot(x - s.x, y - s.y - s.r) < 24 * k ? {size: true} : Math.hypot(x - s.x - s.r * s.k, y - s.y) < 24 * k ? {wide: true} : Math.hypot(x - s.x, y - s.y) < s.r + 8 * k ? {dx: s.x - x, dy: s.y - y, tap: [x, y, k]} : {dx: 0, dy: 0, tap: [x, y, k]}; cv.setPointerCapture(e.pointerId); move(e); });
+const move = e => { if (!drag || !setup) return; const [x, y] = at(e), s = setup; s.touched = picked.mine = true; picked.path = null; if (drag.size) { s.r = Math.max(8, Math.hypot(x - s.x, y - s.y)); $('cr').value = s.r; } else if (drag.wide) s.k = Math.min(1, Math.max(.08, Math.abs(x - s.x) / s.r)); else { s.twin = null; s.x = x + drag.dx; s.y = y + drag.dy; } drawSetup(); };
+cv.addEventListener('click', e => { if (setup && tapOn === 'lifter') { const [x, y] = at(e); tapLifter(x, y); } }); // a click, not a press, so a swipe over the video still scrolls
 cv.addEventListener('pointermove', move); cv.addEventListener('pointercancel', () => { drag = null; });
 cv.addEventListener('pointerup', e => { // a tap on the middle of a plate fits the circle to its rim
   const d = drag; drag = null; if (!d?.tap || !setup) return; const [x, y] = at(e); if (Math.hypot(x - d.tap[0], y - d.tap[1]) > 3 * d.tap[2]) return;
   const k = cv.width / wc.width, p = findShape(grab(), {x: x / k, y: y / k}); if (p) { Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k, k: p.k, twin: null}); $('cr').value = setup.r; drawSetup(); } setTimeout(fromTap, 30);
 });
-function tapLifter(x, y) {
-  if (!scan) return say('Press Find the plate again first.', true); picked.person = {t: tOf('t0'), x, y}; const b = found?.bar && findLift(scan.frames, scan.bars, picked.person);
-  if (b?.lifter) { found = {...b, bar: found.bar, twin: found.twin, lift: b.lift}; drawSetup(); say('That’s the lifter now. Press Analyze.'); } else say('No body was found there. Try another moment with the Start slider.', true);
+// ---------- picking the lifter ----------
+const snap = document.createElement('canvas'); // the frame people are picked on, so a later seek can't swap it
+let early = null; // a tap made before the picture was ready
+let crowd = null, crowdNo = 0, looking = 0; // crowd: everyone found in the frame on screen, {t, people}
+const momentOf = () => vid.duration * $('tp').value / 1000, rest = () => new Promise(r => setTimeout(r, 20));
+// Runs fn with the body model set up for single pictures. Gives null if the person has moved on, or the model can't load.
+async function withModel(no, fn, many = 5, sure = .3) {
+  looking++; $('run').disabled = true;
+  try { if (!landmarker) say('Loading the body model…'); await getModel(f => say(`Loading the body model, ${Math.round(f * 100)}%`)); if (no !== crowdNo || !setup) return null; await aim('IMAGE', many, sure); return no !== crowdNo || !setup ? null : await fn(); }
+  catch (e) { console.warn(e); if (no === crowdNo && setup) say('The body model didn’t load. Check the connection and try again.', true); return null; } finally { if (!--looking) $('run').disabled = false; }
 }
+const noteDup = (list, more) => { for (const lm of more) if (!list.some(q => sameBody(q, lm))) list.push(lm); return list; };
+async function showPeople() {
+  const no = ++crowdNo, t = momentOf(); crowd = null; early = null; say('Looking for people…'); await seek(t); if (no !== crowdNo || !setup) return; snap.width = cv.width; snap.height = cv.height; snap.getContext('2d').drawImage(vid, 0, 0, cv.width, cv.height); crowd = {t, people: []}; drawSetup(); await rest();
+  await withModel(no, async () => {
+    wg.drawImage(snap, 0, 0, wc.width, wc.height); const near = scan?.frames.reduce((a, q) => Math.abs(q.t - t) < Math.abs(a.t - t) ? q : a), people = noteDup(bodies(wc, {x: 0, y: 0, w: cv.width, h: cv.height}, true), near && Math.abs(near.t - t) < .07 ? near.people : []), me = lifterAt(t); if (me) noteDup(people, [me]);
+    crowd = {t, people}; drawSetup(); const have = picked.person || lifterAt(t); say(people.length ? have ? 'Tap someone else if the green box is on the wrong person, then press Analyze.' : 'Tap the person lifting.' : 'Nobody stands out here. Tap the lifter’s chest and I’ll look closer, or move the slider to another moment.');
+  });
+  if (no === crowdNo && setup && early) { const [x, y] = early; early = null; await tapLifter(x, y); }
+}
+async function tapLifter(x, y) {
+  if (!crowd) { early = [x, y]; return; } let t = crowd.t; const tip = 20 * cv.width / (cv.clientWidth || cv.width); let hit = bodyAt(crowd.people, x, y, .35, tip);
+  if (!hit) { // look closer, in smaller and smaller windows around the tap
+    const no = ++crowdNo; say('Looking closer…'); await rest(); const c = document.createElement('canvas'), q = c.getContext('2d'), seen = [];
+    const ok = await withModel(no, async () => { for (const f of [.7, .45, .28]) { const d = f * Math.max(cv.width, cv.height), w = Math.min(cv.width, d), h = Math.min(cv.height, d), b = {x: Math.min(cv.width - w, Math.max(0, x - w / 2)), y: Math.min(cv.height - h, Math.max(0, y - h / 2)), w, h}, m = 640 / Math.max(w, h); c.width = Math.round(w * m); c.height = Math.round(h * m); q.setTransform(m, 0, 0, m, -b.x * m, -b.y * m); q.drawImage(snap, 0, 0); noteDup(seen, bodies(c, b, true)); hit = bodyAt(seen, x, y, .35, tip); if (hit) break; await rest(); } return true; });
+    if (!ok || no !== crowdNo || !setup) return; crowd = {t, people: noteDup(crowd?.people || [], seen)};
+    if (!hit) hit = bodyAt(seen, x, y, .8);
+    // Hidden at this very moment? Use the nearest one where somebody was seen right there.
+    if (!hit && scan) for (const f of scan.frames.filter(f => Math.abs(f.t - t) < 1.5).sort((a, b) => Math.abs(a.t - t) - Math.abs(b.t - t))) if (hit = bodyAt(f.people, x, y, .25, tip)) { t = f.t; break; }
+    if (!hit) { drawSetup(); return say('I can’t make out a body there. Move the slider to a moment where more of the lifter shows, then tap their chest.', true); }
+  }
+  // Keep the bar when the user set it, or when it's already this person's.
+  const keep = !scan || picked.mine || !!found?.bar && (found.sure || picked.plate) && !!sameBody(lifterAt(t), hit);
+  picked.person = {t, lm: hit, track: scan ? followPerson(scan.frames, {t, lm: hit}) : [{t, lm: hit}]}; found = withPerson(found); if (!keep) { picked.plate = false; setup.src = 'plate'; setup.twin = null; found = {...found, bar: null, twin: null, sure: false}; } drawSetup(); await settle(keep);
+}
+/* After a tap: watch that person closely through the clip, then work out which bar they hold.
+   keep: the bar is already settled. */
+async function settle(keep) {
+  const no = ++crowdNo, p = picked.person, here = () => no === crowdNo && setup; let bar = keep && !!found.bar;
+  const a = keep ? tOf('t0') - 1 : 0, b = keep ? tOf('t1') + 1 : vid.duration, F = scan?.frames.filter(q => q.t >= a && q.t <= b) || [], grow = () => { p.track = followPerson(scan.frames, {t: p.t, lm: p.lm}); found = withPerson(found); };
+  if (F.length && (p.track.filter(q => q.t >= a && q.t <= b).length < .7 * F.length || !keep)) await withModel(no, async () => {
+    const box = around(p.lm, .8), m = Math.min(2, 560 / Math.max(box.w, box.h)), c = document.createElement('canvas'), q = c.getContext('2d'); c.width = Math.round(box.w * m); c.height = Math.round(box.h * m); q.setTransform(m, 0, 0, m, -box.x * m, -box.y * m); let n = 0;
+    for await (const s of framesOf(Math.max(0, a), Math.min(vid.duration, b), scan.fps)) { if (!here()) return; s.draw(q, cv.width, cv.height); const f = scan.frames.reduce((u, r) => Math.abs(r.t - s.t) < Math.abs(u.t - s.t) ? r : u); addPeople(f, bodies(c, box, true)); if (n++ % 3 === 0) { say(`Got them. Following them through the clip, ${Math.min(99, Math.round(100 * n / F.length))}%`); await rest(); } }
+  }, 3, .2);
+  if (!here()) return; if (scan) grow();
+  if (!keep) {
+    say('Got them. Finding their bar…'); await rest(); let f = findLift(scan.frames, scan.bars, p); const ok = f => f?.lifter && f.sure;
+    if (!ok(f)) { scan.bars.push(...await narrowBars(scan, [p.track], async q => { say(`Got them. Finding their bar, ${Math.round(q * 100)}%`); await rest(); })); if (!here()) return; f = findLift(scan.frames, scan.bars, p); }
+    // Their hands are the fallback, and the better guide when a plate disagrees with them.
+    const h = findLift(scan.frames, handBars(scan.frames, [p.track]), p), n = f => f.bar.reps.length; if (!ok(f)) f = h?.lifter && !(f?.lifter && n(f) > n(h)) ? h : f?.lifter ? f : null; else if (h?.lifter && n(h) > n(f) && h.hold > f.hold + .6) f = h;
+    if (f) { picked.plate = bar = true; found = withPerson(f); await useFound(); if (!here()) return; }
+  }
+  if (tapOn === 'lifter') drawSetup();
+  const n = bar && found.bar?.reps.length ? `, ${NAME[S.lift].toLowerCase()}, ${plural(setSpan({...found, lift: S.lift}, vid.duration).reps, 'rep')}` : '';
+  say(!bar && !keep ? 'Got them, but not their bar. Choose Near plate and tap it, or No plate to follow their hands.' : setup.src === 'hands' ? `Got them${n}. No plate is clear, so the bar will be followed by their hands. Press Analyze.` : `Got them${n}. Press Analyze.`);
+}
+// Once someone has been tapped, they are the lifter whatever the scan thought.
+function withPerson(f) { const p = picked.person; return p ? {lift: null, hold: 0, sure: false, twin: null, bar: null, ...f, lifter: p.track, L: usual(p.track), others: [p.track]} : f; }
+$('tp').oninput = () => { clearTimeout(tmr); crowdNo++; tmr = setTimeout(showPeople, 160); };
 
 // ---------- tracking ----------
 let stopRun = false, runDone = Promise.resolve(); $('cancel').onclick = () => { stopRun = true; };
 $('run').onclick = () => {
-  if (!setup) { pause(); setup = {...lastSetup, touched: true}; mode('setup'); atStart(); return; }
+  if (!setup) { const lost = !!res && !res.pose; pause(); setup = {...lastSetup, touched: true}; mode('setup', lost ? 'lifter' : null); atStart(); return; } if (looking) return;
   runDone = track();
 };
 let lastSetup = null;
 // The part of the frame the lifter and bar use during the set. Cropping to it keeps most other people out of the picture
 // and gives the body model more pixels to work with.
 function region(a, b, s) {
-  const k = found?.lifter?.filter(q => q.t > a - .5 && q.t < b + .5); if (!k || k.length < 4) return {x: 0, y: 0, w: cv.width, h: cv.height};
-  const c = k.map(q => cropFor(q.lm, cv.width, cv.height)), x = Math.min(...c.map(q => q.x), s.x), y = Math.min(...c.map(q => q.y)); return {x, y, w: Math.max(...c.map(q => q.x + q.w), s.x) - x, h: Math.max(...c.map(q => q.y + q.h), s.y) - y};
+  const p = picked.person, k = [...(found?.lifter?.filter(q => q.t > a - .5 && q.t < b + .5) || []), ...(p ? [p] : [])]; if (k.length < (p ? 1 : 4)) return {x: 0, y: 0, w: cv.width, h: cv.height};
+  const c = k.map(q => around(q.lm, p && k.length < 8 ? .6 : 0)), x = Math.min(...c.map(q => q.x), s.x), y = Math.min(...c.map(q => q.y)); return {x, y, w: Math.max(...c.map(q => q.x + q.w), s.x) - x, h: Math.max(...c.map(q => q.y + q.h), s.y) - y};
 }
+// The space around one body, with this many trunk lengths to spare.
+const around = (lm, pad) => { const z = cropFor(lm, cv.width, cv.height), e = pad * Math.max(torso(lm), .3 * z.h), x = Math.max(0, z.x - e), y = Math.max(0, z.y - e); return {x, y, w: Math.min(cv.width, z.x + z.w + e) - x, h: Math.min(cv.height, z.y + z.h + e) - y}; };
 async function track() {
   clearTimeout(tmr); guessNo++; const s = lastSetup = {...setup}, a = tOf('t0'), b = tOf('t1'), k = cv.width / wc.width; stopRun = false; busy = true; setup = null; res = null; mode('busy'); $('prog').value = 0;
   const job = {W: cv.width, H: cv.height, plateR: s.twin ? (s.r + s.twin.r) / 2 : s.r, k: s.src === 'hands' ? 1 : s.k, by: s.src === 'hands' ? 'height' : 'plate', frames: [], start: a, end: b}, back = () => { raw = null; busy = false; setup = s; mode('setup'); };
@@ -388,9 +465,9 @@ async function track() {
   try {
     say('Loading the body model…'); 
     try { await getModel(f => { $('prog').value = f; say(`Loading the body model, ${Math.round(f * 100)}%`); }); } catch (e) { console.warn(e); bodyOk = false; if (s.src === 'hands') throw Error('The body model didn’t load, and following the hands needs it. Check the connection, or choose Near plate.'); }
-    const lifter = found?.lifter, R = region(a, b, s), rc = document.createElement('canvas'), rs = Math.min(1, 720 / Math.max(R.w, R.h)), rg = rc.getContext('2d'); rc.width = Math.round(R.w * rs); rc.height = Math.round(R.h * rs);
-    let people = found?.others.length ? 3 : 1, lostFor = 0; if (bodyOk) await landmarker.setOptions({runningMode: 'VIDEO', numPoses: people});
-    raw = job; await seek(a); let tr = null, tr2 = null, off = [0, 0], cam = S.steady ? new CameraTracker() : null, last = -1, body = null; const N = Math.max(1, Math.floor((b - a) * S.fps)), w0 = performance.now();
+    const lifter = found?.lifter, mine = picked.person, rc = document.createElement('canvas'), rg = rc.getContext('2d'); let R, rs; const look = q => { R = q; rs = Math.min(mine ? 2 : 1, 720 / Math.max(R.w, R.h)); rc.width = Math.round(R.w * rs); rc.height = Math.round(R.h * rs); }; const R0 = region(a, b, s); look(R0);
+    let people = !mine && found?.others?.length ? 3 : 1, lostFor = 0; if (bodyOk) await aim('VIDEO', people, mine ? .3 : .5);
+    raw = job; await seek(a); let tr = null, tr2 = null, off = [0, 0], cam = S.steady ? new CameraTracker() : null, last = -1, body = mine ? {t: mine.t, lm: mine.lm} : null; const N = Math.max(1, Math.floor((b - a) * S.fps)), w0 = performance.now();
     let i = -1;
     for await (const shot of framesOf(a, b, S.fps)) {
       i++; if (stopRun) { back(); await atStart(); say('Stopped.'); return; }
@@ -408,17 +485,19 @@ async function track() {
       if (cam) { const q = f.bar || {x: s.x, y: s.y}, c = cam.step(gr, {x: s.twin ? tr.x : q.x / k, y: s.twin ? tr.y : q.y / k, r: s.r / k}); f.cam = {x: c.x * k, y: c.y * k}; }
       if (bodyOk && (i % Math.max(1, Math.round(S.fps / 15)) === 0 || s.src === 'hands')) {
         rg.setTransform(rs, 0, 0, rs, -R.x * rs, -R.y * rs); shot.draw(rg, cv.width, cv.height); const all = bodies(rc, R);
-        f.lm = pickLifter(all, {L: found?.L, prev: body && t - body.t < .4 ? body.lm : null, plan: lifter && expect(lifter, t), bar: f.bar?.c && !s.twin ? f.bar : null, r: s.r});
-        if (f.lm) { body = {t, lm: f.lm}; lostFor = 0; } else if (++lostFor === 6 && people < 3) { people = 3; await landmarker.setOptions({numPoses: 3}); }
+        // Whoever was tapped is followed by where they are, wherever the bar is. Otherwise being near the bar counts too.
+        const gone = body ? Math.abs(t - body.t) : 9, plan = lifter && (!mine || lifter.some(q => Math.abs(q.t - t) < .8)) ? expect(lifter, t) : null;
+        f.lm = pickLifter(all, {L: found?.L, prev: body && (gone < .4 || mine && !plan) ? body.lm : null, slack: mine ? Math.min(1.4, .75 + .5 * gone) : .75, plan, bar: !mine && f.bar?.c && !s.twin ? f.bar : null, r: s.r});
+        if (f.lm) { body = {t, lm: f.lm}; if (mine && people > 1 && lostFor) { people = 1; await aim('VIDEO', 1, .3); } lostFor = 0; } else { lostFor++; if (lostFor === 6 && people < 3) { people = 3; await aim('VIDEO', 3, mine ? .3 : .5); } if (mine && lostFor % 8 === 0) look([{x: 0, y: 0, w: cv.width, h: cv.height}, around(body.lm, .5), around(body.lm, 1.2), R0][lostFor / 8 % 4]); } // lost: look again where they last were
       }
       if (s.src === 'hands' && f.lm) { const q = [15, 16].map(j => f.lm[j]).filter(p => p.v > .3); if (q.length) f.bar = {x: q.reduce((z, p) => z + p.x, 0) / q.length, y: q.reduce((z, p) => z + p.y, 0) / q.length, c: 1}; }
       job.frames.push(f);
       if (i % 3 === 0) { vt = t; shot.draw(g, cv.width, cv.height); overlay(t); if (f.bar) { g.strokeStyle = f.bar.c ? '#ffd23e' : '#ff5f69'; g.lineWidth = 3; g.beginPath(); for (const e of f.ends || [{...f.bar, r: s.src === 'hands' ? 14 : s.r, k: s.src === 'hands' || s.twin ? 1 : s.k}]) { g.moveTo(e.x + e.r * e.k, e.y); g.ellipse(e.x, e.y, e.r * e.k, e.r, 0, 0, 7); } g.stroke(); }
         $('prog').value = i / N; const left = (performance.now() - w0) / (i + 1) * (N - i) / 1000; say(i < 15 ? 'Tracking the bar and body…' : `Tracking the bar and body, about ${left < 60 ? Math.ceil(left) + ' s' : Math.ceil(left / 60) + ' min'} left. Keep this tab open.`); await new Promise(r => setTimeout(r)); }
     }
-    await seek(last); fillBodies(job.frames); busy = false; rep = 0; pair = null; recompute();
+    await seek(last); fillBodies(job.frames); const saw = job.frames.filter(f => f.lm).length / Math.max(1, job.frames.length); busy = false; rep = 0; pair = null; recompute();
     if (res.error) { const m = res.error; back(); await atStart(); say(m, true); return; }
-    mode('results'); say(bodyOk ? `Done: ${NAME[S.lift].toLowerCase()}, ${plural(res.reps.length, 'rep')} at ${S.load} ${S.unit}. Change the weight below if that isn’t right.` : 'Done, but the body model didn’t load, so there is no body position analysis.', !bodyOk);
+    mode('results'); say(bodyOk ? `Done: ${NAME[S.lift].toLowerCase()}, ${plural(res.reps.length, 'rep')} at ${S.load} ${S.unit}. Change the weight below if that isn’t right.${saw >= .7 ? '' : saw ? ` The lifter’s body was only visible for ${Math.round(saw * 100)}% of the set, so angles are missing in places.` : ' The lifter’s body wasn’t found. Choose Fix the tracking, then tap them.'}` : 'Done, but the body model didn’t load, so there is no body position analysis.', !bodyOk);
     await pick(0, false); await autosave();
   } catch (e) { console.error(e); back(); await atStart(); say(e.message || 'Tracking stopped with an error.', true); }
 }

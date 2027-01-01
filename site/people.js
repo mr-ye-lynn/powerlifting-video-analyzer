@@ -6,6 +6,30 @@ export const torso = lm => Math.hypot(lm[NECK].x - lm[PELVIS].x, lm[NECK].y - lm
 export const hands = lm => { const a = lm[15], b = lm[16]; return Math.abs(a.v - b.v) > .35 ? (a.v > b.v ? a : b) : mid(a, b); };
 const apart = (a, b) => (Math.hypot(a[NECK].x - b[NECK].x, a[NECK].y - b[NECK].y) + Math.hypot(a[PELVIS].x - b[PELVIS].x, a[PELVIS].y - b[PELVIS].y)) / 2;
 
+// A body's size in pixels. Seen from above or bending toward the camera the trunk looks short, so the whole outline counts too.
+const size = lm => { const P = lm.filter(p => p.v > .3), d = P.length < 4 ? 0 : Math.hypot(Math.max(...P.map(p => p.x)) - Math.min(...P.map(p => p.x)), Math.max(...P.map(p => p.y)) - Math.min(...P.map(p => p.y))); return Math.max(torso(lm), .28 * d, 1); };
+const LIMBS = [[33, 34, .25], [11, 12, .1], [23, 24, .15], [33, 0, .15], [11, 13], [13, 15], [12, 14], [14, 16], [23, 25], [25, 27], [24, 26], [26, 28]];
+// How far a tap is from this body, in body sizes. 0 is on it.
+export function reach(lm, x, y) {
+  let best = Infinity; const L = size(lm);
+  for (const [i, j, pad = .08] of LIMBS) { const a = lm[i], b = lm[j]; if (Math.min(a.v, b.v) < .2) continue; const X = b.x - a.x, Y = b.y - a.y, u = Math.min(1, Math.max(0, ((x - a.x) * X + (y - a.y) * Y) / (X * X + Y * Y || 1))); best = Math.min(best, Math.max(0, Math.hypot(a.x + u * X - x, a.y + u * Y - y) / L - pad)); }
+  const P = lm.filter(p => p.v > .3), xs = P.map(p => p.x), ys = P.map(p => p.y), e = .1 * L; // anywhere in the outline will do when nobody is closer
+  return P.length > 5 && x > Math.min(...xs) - e && x < Math.max(...xs) + e && y > Math.min(...ys) - 2.5 * e && y < Math.max(...ys) + e ? Math.min(best, .3) : best;
+}
+// The person a tap means, or null when nobody is close enough.
+// far: how close is close enough, in body sizes; px: or within a fingertip, in pixels, which is what matters for someone small.
+export function bodyAt(people, x, y, far = .35, px = 0) { let best = null, d = Infinity; for (const lm of people) { const q = reach(lm, x, y); if (q > Math.max(far, px / size(lm))) continue; if (q < d || best && q === d && size(lm) < size(best)) { d = q; best = lm; } } return best; }
+// Someone's usual trunk length over a whole track; one bent-over moment says little.
+export const usual = track => median(track.map(q => torso(q.lm)));
+/* Follows one chosen person through the scan, both ways from the moment they were picked. pick: {t, lm}. */
+export function followPerson(frames, pick) {
+  const out = [pick];
+  for (const dir of [1, -1]) {
+    let last = pick; const big = [size(pick.lm)], F = frames.filter(f => dir * (f.t - pick.t) > .01); if (dir < 0) F.reverse();
+    for (const f of F) { const dt = Math.abs(f.t - last.t), L = median(big.slice(-7)); let best = null, cost = Infinity; for (const lm of f.people) { const d = apart(lm, last.lm) / L, s = Math.abs(Math.log(size(lm) / L)); if (d < Math.min(1.4, .45 + .5 * dt) && s < .5 && d + .4 * s < cost) { cost = d + .4 * s; best = lm; } } if (best) { out.push(last = {t: f.t, lm: best}); big.push(size(best)); } } // measured against their usual size, so one bad frame can't throw it off
+  }
+  return out.sort((a, b) => a.t - b.t);
+}
 // Same person from frame to frame.
 export function link(frames) {
   const tracks = [];
@@ -49,9 +73,17 @@ function grip(track, bar) {
   const wide = median(use.map(q => Math.abs(q.lm[11].x - q.lm[12].x))) / L, onChest = !bar.hands && lift !== 'bench' && wide > .4 && median(use.map(({p, lm}) => { const x = p.x + bar.cam[p.i].x, y = bar.cam[p.i].y - p.y; return Math.abs(x - lm[NECK].x) < .6 * Math.abs(lm[11].x - lm[12].x) + .2 * L && y > lm[NECK].y - .1 * L && y < lm[PELVIS].y ? 1 : 0; })) > .5;
   return {L, lift, along, hold: 1.5 + 1.2 * (along - .7) - 2.2 * loose - .8 * (lift === 'squat' ? off : hOff) - .35 * Math.max(0, hx - 1) - 2 * Math.max(0, Math.abs(Math.log(bar.r / L / .45)) - .5) - (onChest ? 2 : 0) - slip - .3 * (1 - use.length / all.length)};
 }
+/* A bar beside someone the user has tapped. Their hands can be hidden behind the plates, so being close enough to hold it
+   for the whole set will do. */
+function beside(track, bar) {
+  const near = new Map(track.map(q => [q.t, q.lm])), use = moving(bar).filter(p => near.has(p.t)).map(p => ({x: p.x + bar.cam[p.i].x, y: bar.cam[p.i].y - p.y, lm: near.get(p.t)})); if (use.length < 5 || bar.reps.length < 2 || median(use.map(q => Math.max(q.lm[15].v, q.lm[16].v))) > .6) return null; // hands in plain view settle it
+  const L = quant(use.map(q => size(q.lm)), .6), far = quant(use.map(q => Math.abs(q.x - (q.lm[NECK].x + q.lm[PELVIS].x) / 2)), .8) / L, top = quant(use.map(q => q.y - q.lm[NECK].y), .1) / L, big = bar.r / L; if (far > 1.5 || top < -.6 || big < .25 || big > 1.5) return null;
+  const lean = quant(use.map(({lm}) => Math.atan2(Math.abs(lm[NECK].x - lm[PELVIS].x), lm[PELVIS].y - lm[NECK].y) * 180 / Math.PI), .25), low = quant(use.map(q => q.y - q.lm[PELVIS].y), .9) / L;
+  return {L, lift: lean > 52 ? 'bench' : low > .1 ? 'deadlift' : 'squat', hold: .4 - .15 * far};
+}
 // The same bar's other end: same size, well to the side, rising and falling together. Seen from behind, in front and at an angle.
 function twins(a, b) {
-  if (a === b || Math.abs(Math.log(a.r / b.r)) > .4) return false; const m = new Map(a.ok.map(p => [p.i, p])), use = b.ok.filter(p => m.has(p.i)); if (use.length < 8) return false;
+  if (a === b || Math.abs(Math.log(a.r / b.r)) > .4 || Math.abs(a.k - b.k) > .4) return false; const m = new Map(a.ok.map(p => [p.i, p])), use = b.ok.filter(p => m.has(p.i)); if (use.length < 8) return false;
   const r = (a.r + b.r) / 2, gap = median(use.map(p => Math.abs(p.x - m.get(p.i).x))); return gap > 2.6 * r && gap < 11 * r && Math.abs(Math.log(a.range / b.range)) < .35 && corr(use.map(p => m.get(p.i).y), use.map(p => p.y)) > .93;
 }
 // Is b the rim around a, where a is only the hub or a printed ring? Both then move as one, about the same middle.
@@ -61,7 +93,7 @@ function rimOf(a, b) {
 }
 /* Nothing plate-like to follow: an empty bar, tiny plates, or plates out of the shot. The hands hold the bar, so each
    person's hands stand in for one. */
-export const handBars = frames => link(frames).map(k => { const L = quant(k.map(q => torso(q.lm)), .7), at = new Map(k.map(q => [q.t, q.lm])); return {r: .45 * L, k: 1, sc: .3, hands: true, path: frames.map(f => { const lm = at.get(f.t), h = lm && hands(lm); return h && Math.max(lm[15].v, lm[16].v) > .5 ? {t: f.t, x: h.x, y: h.y, c: .9} : {t: f.t, x: 0, y: 0, c: 0}; })}; });
+export const handBars = (frames, tracks = link(frames)) => tracks.map(k => { const L = quant(k.map(q => torso(q.lm)), .7), at = new Map(k.map(q => [q.t, q.lm])); return {r: .45 * L, k: 1, sc: .3, hands: true, path: frames.map(f => { const lm = at.get(f.t), h = lm && hands(lm); return h && Math.max(lm[15].v, lm[16].v) > .5 ? {t: f.t, x: h.x, y: h.y, c: .9} : {t: f.t, x: 0, y: 0, c: 0}; })}; });
 // Both hands and the torso length of everyone whose hands are apart in this frame, for finding plates seen edge-on.
 export const gripsIn = (tracks, t) => tracks.flatMap(k => { const q = k.find(q => q.t === t); return q && q.lm[15].v > .4 && q.lm[16].v > .4 ? [{a: q.lm[15], b: q.lm[16], L: quant(k.map(p => torso(p.lm)), .7)}] : []; });
 // Several reps of the same height are a strong sign; one rise could be anything.
@@ -74,12 +106,12 @@ const elsewhere = (a, b) => { const m = new Map(a.ok.map(p => [p.i, p])), d = b.
 export function findLift(frames, bars, tapped, only) {
   const moves = barMoves(bars).filter(b => !only || b.sc === bars[0].sc && b.r === bars[0].r), tracks = link(frames), span = frames.at(-1).t - frames[0].t || 1, all = [];
   const dist = k => { const q = k.reduce((a, b) => Math.abs(b.t - tapped.t) < Math.abs(a.t - tapped.t) ? b : a).lm; return Math.hypot((q[NECK].x + q[PELVIS].x) / 2 - tapped.x, (q[NECK].y + q[PELVIS].y) / 2 - tapped.y); };
-  const pool = tapped && tracks.length ? [tracks.reduce((a, b) => dist(b) < dist(a) ? b : a)] : tracks;
+  const pool = tapped?.track ? [tapped.track] : tapped && tracks.length ? [tracks.reduce((a, b) => dist(b) < dist(a) ? b : a)] : tracks;
   for (const b of moves) {
     if (!b.reps.length || b.range < .7) continue;
     // a steel plate keeps its pattern as it moves, a shirt or a chest does not
     const s = 1.8 + 9 * (Math.min(.93, b.c) - .87) + .8 * b.seen + 2 * b.sc + even(b.reps) - (b.range < .6 * median(b.reps.map(r => r.rise)) ? .9 : 0) - 1.1 * Math.min(1.5, b.side / b.range) + .25 * Math.min(2, b.r / 30) + (moves.some(q => twins(b, q)) ? 1 : 0) - (moves.some(q => rimOf(b, q)) ? 1 : 0) - (b.hands ? 1.6 : 0);
-    for (const k of b.hands ? pool : [null, ...pool]) { const g = k && grip(k, b); if (k && !(g?.hold > 0) || b.hands && (b.range * b.r < .3 * g.L || b.range * b.r > 2.2 * g.L)) continue; const v = s + (k ? g.hold + .6 * (k.at(-1).t - k[0].t) / span : -.2); all.push({v, bar: b, lifter: k, L: g?.L, lift: g?.lift || null, hold: g?.hold ?? 0}); }
+    for (const k of b.hands ? pool : [null, ...pool]) { let g = k && grip(k, b); if (tapped?.track && !b.hands && !(g?.hold > 0)) g = beside(k || pool[0], b); if (k && !(g?.hold > 0) || b.hands && (b.range * b.r < .3 * g.L || b.range * b.r > 2.2 * g.L)) continue; const v = s + (k ? g.hold + .6 * (k.at(-1).t - k[0].t) / span : -.2); all.push({v, bar: b, lifter: k, L: g?.L, lift: g?.lift || null, hold: g?.hold ?? 0}); }
   }
   if (!all.length) return null; const best = all.sort((a, b) => b.v - a.v)[0], twin = best.bar.hands ? null : moves.filter(q => twins(best.bar, q)).sort((a, b) => b.c - a.c)[0] || null, agree = !elsewhere(best.bar, all.find(q => !q.lifter)?.bar || best.bar); return {...best, all, agree, twin, others: tracks.filter(k => k !== best.lifter), sure: !!best.lifter && best.v > 3.8 && (best.bar.reps.length > 1 || best.hold > .75 && agree && !best.bar.hands) && !all.some(q => q.v > best.v - .4 && elsewhere(q.bar, best.bar) && !twins(q.bar, best.bar) && !(q.lifter === best.lifter && (q.bar.hands || best.bar.hands && q.bar.reps.length <= best.bar.reps.length)) && !(!q.lifter && best.hold > 1.4 && best.bar.reps.length > 1 && q.bar.sc < 1))};
 }
@@ -119,7 +151,7 @@ export function pickLifter(people, want) {
   for (const lm of people) {
     const L = want.L || torso(lm), size = torso(lm) / L, h = [lm[15], lm[16]], bar = want.bar ? Math.min(...h.map(p => Math.hypot(p.x - want.bar.x, p.y - want.bar.y))) / want.r : 0;
     const move = want.prev ? apart(lm, want.prev) / L : 0, plan = want.plan ? apart(lm, want.plan) / L : 0;
-    if (size < .35 || size > 2 || move > .75 || plan > 1.1 || bar > (want.plan ? 5 : 3)) continue;
+    if (size < .35 || size > 2 || move > (want.slack || .75) || plan > 1.1 || bar > (want.plan ? 5 : 3)) continue;
     const c = move + .6 * plan + .15 * bar + .5 * Math.abs(Math.log(size)); if (c < cost) { cost = c; best = lm; }
   }
   return best;
