@@ -2,6 +2,7 @@
   "name": "powerlifting-video-analyzer",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "setup": "npm install && bash setup.sh",

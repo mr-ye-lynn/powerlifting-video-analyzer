@@ -36,3 +36,7 @@ On claude.ai the log is saved to the artifact's database and CSV export is avail
 - Film side-on with a still phone. Every speed is scaled from the circled plate, so a badly fitted circle makes every number wrong.
 - Speeds at a 1RM come from [Helms et al. 2017](https://pubmed.ncbi.nlm.nih.gov/27243918/). Speed per rep in reserve is fitted to group averages from [a 2025 study](https://peerj.com/articles/19797/) for squat and bench. The deadlift figure is a rougher estimate.
 - Tested on simulated lifts, one real side-on deadlift set, and squat and bench attempts from one meet filmed from the front or at an angle. Depth and bench position checks have not been tested on real side-on video.
+
+## License
+
+[MIT](LICENSE). MediaPipe, which `npm run setup` downloads, is Google's and has its own Apache 2.0 license.
