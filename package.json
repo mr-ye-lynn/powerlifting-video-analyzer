@@ -1,0 +1,14 @@
+{
+  "name": "powerlifting-video-analyzer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "npm install && bash setup.sh",
+    "start": "python3 -m http.server 8000 --directory site",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@mediapipe/tasks-vision": "1.5.0"
+  }
+}

@@ -1,0 +1,285 @@
+// Pure analysis: no DOM. Positions in metres, up = positive, times in real seconds.
+export const LIFTS = {
+  // v1: mean bar speed at a true 1RM in powerlifters (Helms et al. 2017).
+  // perRep: speed gained per rep left in reserve. Squat and bench are fitted to the group means in Table 2 of
+  // Paulsen et al. 2025 (PeerJ 19797; 19 trained lifters, last rep of each set). Deadlift was not in that study, so
+  // its value is scaled from a published deadlift load-velocity line. All are replaced once a lifter logs enough sets.
+  squat:    {name: 'Squat',    v1: 0.23, perRep: 0.107, down: true},
+  bench:    {name: 'Bench press', v1: 0.10, perRep: 0.093, down: true},
+  deadlift: {name: 'Deadlift', v1: 0.14, perRep: 0.065, down: false},
+};
+// Percent of 1RM by reps-to-failure (widely used RPE chart). Index 0 = 1 rep.
+const PCT = [100, 95.5, 92.2, 89.2, 86.3, 83.7, 81.1, 78.6, 76.2, 73.9, 70.7, 68, 65.3, 62.6, 60, 57.5];
+export function pctOfMax(repsToFail) {
+  const x = Math.min(PCT.length - 1, Math.max(0, repsToFail - 1)), i = Math.floor(x);
+  return (PCT[i] + (PCT[Math.min(i + 1, PCT.length - 1)] - PCT[i]) * (x - i)) / 100;
+}
+export const mean = a => a.reduce((s, v) => s + v, 0) / a.length;
+export const median = a => { const b = [...a].sort((p, q) => p - q), n = b.length; return n ? (b[(n - 1) >> 1] + b[n >> 1]) / 2 : NaN; };
+const quant = (a, q) => { const b = [...a].sort((p, r) => p - r); return b[Math.round((b.length - 1) * q)]; };
+
+// Zero-lag Butterworth (second order, run forward then back), with reflected ends.
+export function lowpass(x, fs, fc) {
+  const n = x.length;
+  if (n < 8 || fc >= fs * 0.45) return Float64Array.from(x);
+  const k = Math.tan(Math.PI * fc / 0.802 / fs > 1.5 ? 1.5 : Math.PI * fc / 0.802 / fs), q = Math.SQRT2;
+  const d = 1 + q * k + k * k, b0 = k * k / d, a1 = 2 * (k * k - 1) / d, a2 = (1 - q * k + k * k) / d;
+  const pad = Math.min(n - 1, Math.round(fs)), ext = [];
+  for (let i = pad; i > 0; i--) ext.push(2 * x[0] - x[i]);
+  for (let i = 0; i < n; i++) ext.push(x[i]);
+  for (let i = 1; i <= pad; i++) ext.push(2 * x[n - 1] - x[n - 1 - i]);
+  const run = s => {
+    let x1 = s[0], x2 = s[0], y1 = s[0], y2 = s[0];
+    return s.map(v => { const y = b0 * (v + 2 * x1 + x2) - a1 * y1 - a2 * y2; x2 = x1; x1 = v; y2 = y1; y1 = y; return y; });
+  };
+  return Float64Array.from(run(run(ext).reverse()).reverse().slice(pad, pad + n));
+}
+// Put irregular samples on an even clock. Returns null if there is too little to use.
+function resample(ts, vs, t0, n, fs) {
+  const out = new Float64Array(n); let j = 0;
+  if (ts.length < 2) return null;
+  for (let i = 0; i < n; i++) {
+    const t = t0 + i / fs;
+    while (j < ts.length - 2 && ts[j + 1] < t) j++;
+    const u = Math.min(1, Math.max(0, (t - ts[j]) / (ts[j + 1] - ts[j] || 1)));
+    out[i] = vs[j] + (vs[j + 1] - vs[j]) * u;
+  }
+  return out;
+}
+const angle = (a, b, c) => { // at b, degrees
+  const u = [a[0] - b[0], a[1] - b[1]], w = [c[0] - b[0], c[1] - b[1]];
+  return Math.acos(Math.max(-1, Math.min(1, (u[0] * w[0] + u[1] * w[1]) / (Math.hypot(...u) * Math.hypot(...w) || 1)))) * 180 / Math.PI;
+};
+
+function turningPoints(y, thr) {
+  const pts = []; let lo = 0, hi = 0, dir = 0;
+  for (let i = 1; i < y.length; i++) {
+    if (y[i] > y[hi]) hi = i;
+    if (y[i] < y[lo]) lo = i;
+    if (dir >= 0 && y[hi] - y[i] > thr) { pts.push({i: hi, top: true}); dir = -1; lo = i; }
+    else if (dir <= 0 && y[i] - y[lo] > thr) { pts.push({i: lo, top: false}); dir = 1; hi = i; }
+  }
+  if (dir > 0) pts.push({i: hi, top: true});
+  if (dir < 0) pts.push({i: lo, top: false});
+  return pts;
+}
+
+// Where the camera had turned to by this frame, in video pixels.
+const cx = f => f.cam?.x || 0, cy = f => f.cam?.y || 0;
+/* raw: {frames:[{vt, cam:{x,y}?, bar:{x,y,c}|null, lm:[35×{x,y,v}]|null}], plateR (px)}
+   o: {lift, load, slow, plateM (diameter, m), v1, perRep, pauseTarget} */
+export function analyze(raw, o) {
+  const L = LIFTS[o.lift], scale = o.plateM / 2 / raw.plateR, slow = o.slow || 1, warn = [];
+  const ok = raw.frames.filter(f => f.bar && f.bar.c > 0);
+  if (ok.length < 15) return {error: 'The bar was only found in ' + ok.length + ' frames. Check the circle sits on the plate at the start of the set.'};
+  const ts = ok.map(f => f.vt / slow), dt = median(ts.slice(1).map((t, i) => t - ts[i]));
+  const fs = Math.min(120, Math.max(15, 1 / dt)), t0 = ts[0], n = Math.floor((ts.at(-1) - t0) * fs) + 1;
+  const fc = o.lift === 'deadlift' ? 7 : 6;
+  const x = lowpass(resample(ts, ok.map(f => (f.bar.x - cx(f)) * scale), t0, n, fs), fs, fc);
+  const y = lowpass(resample(ts, ok.map(f => (cy(f) - f.bar.y) * scale), t0, n, fs), fs, fc);
+  const v = new Float64Array(n);
+  for (let i = 1; i < n - 1; i++) v[i] = (y[i + 1] - y[i - 1]) * fs / 2;
+  const T = i => t0 + i / fs;
+  const lost = 1 - ok.length / raw.frames.length;
+  if (lost > 0.08) warn.push(`The bar was lost in ${Math.round(lost * 100)}% of frames, and those gaps are filled in with straight lines.`);
+  if (fs < 24) warn.push('The video has few frames per second, so peak speeds read low.');
+
+  const sway = Math.max(...ok.map(f => Math.hypot(cx(f), cy(f))));
+  if (sway * scale > 0.04) warn.push(`The camera moved during the set by about ${Math.round(sway * scale * 100)} cm at the plate. That has been taken out of the speeds, but a phone that stays still is more accurate.`);
+  const pose = poseSeries(raw, o, scale, t0, n, fs);
+  if (pose?.view === 'front') warn.push('This looks like a front or rear view. Bar speed is fine, but forward and back bar path, depth and joint angles need a side view.');
+
+  const lo = quant(y, 0.01), hi = quant(y, 0.99), range = hi - lo;
+  const reps = [];
+  if (range >= 0.08) {
+    const tp = turningPoints(y, Math.max(0.06, range * 0.45));
+    for (let k = 0; k < tp.length - 1; k++) {
+      if (tp[k].top || !tp[k + 1].top) continue;
+      const prev = tp[k - 1];
+      if (L.down && !prev) continue;                                   // starts from the bottom: no descent, so an unrack
+      if (!L.down && y[tp[k].i] > lo + range * 0.35) continue;         // deadlifts start near the floor
+      reps.push(measure(prev ? prev.i : null, tp[k].i, tp[k + 1].i));
+    }
+  }
+  function measure(iPrev, iLow, iTop) {
+    const yl = y[iLow], rise = y[iTop] - yl;
+    let s = iLow; while (s < iTop && y[s] < yl + Math.min(0.02, rise * 0.1)) s++;
+    while (s > iLow && v[s] > 0.03) s--;
+    // A rebound or a heave also starts upward. Work back from a fifth of the way up to the real drive,
+    // unless the bar was held off the bottom, which is a pause rather than a rebound.
+    let c = iLow; while (c < iTop && y[c] < yl + rise * 0.2) c++;
+    while (c > iLow && v[c] > 0.03) c--;
+    let fell = false; for (let i = iLow; i < c; i++) fell ||= v[i] < -0.08;
+    if (c > s && (fell || y[c] < yl + 0.05)) s = c;
+    let e = s; while (e < iTop && !(y[e] >= yl + rise * 0.95 && v[e] <= 0.05)) e++;
+    let d0 = null, d1 = null;
+    if (iPrev != null) {
+      let m = iPrev; for (let i = iPrev; i <= iLow; i++) if (v[i] < v[m]) m = i;
+      // Plates bounce on the floor, so a deadlift's stop starts once the bar has settled.
+      if (L.down) { d1 = m; while (d1 < s && v[d1] < -0.06) d1++; } else { d1 = s; while (d1 > m && Math.abs(v[d1 - 1]) < 0.08) d1--; }
+      d0 = m; while (d0 > iPrev && v[d0] < -0.05) d0--;
+    }
+    // Holds on the way up (pause deadlifts, or a grind that stops dead)
+    const holds = [];
+    for (let i = s + 1; i < e; i++) if (Math.abs(v[i]) < 0.05) {
+      let j = i; while (j < e && Math.abs(v[j]) < 0.05) j++;
+      const h = (y[i] - yl) / rise;
+      if ((j - i) / fs >= 0.25 && h > 0.08 && h < 0.92) holds.push({i0: i, i1: j, dur: (j - i) / fs, height: h});
+      i = j;
+    }
+    const held = holds.reduce((a, h) => a + h.dur, 0), tUp = (e - s) / fs;
+    let pk = s; for (let i = s; i <= e; i++) if (v[i] > v[pk]) pk = i;
+    // Sticking point: the slowest spot between two speed peaks
+    let stick = null, run = s;
+    for (let i = s + 1; i < e; i++) {
+      if (v[i] > v[run]) run = i;
+      if (v[i] < v[i - 1] && v[i] <= v[i + 1] && v[i] < v[run] * 0.88) {
+        let after = 0; for (let j = i; j <= e; j++) after = Math.max(after, v[j]);
+        if (after > v[i] * 1.1 && after - v[i] > 0.02 && (!stick || v[i] < stick.v)) stick = {i, v: v[i], height: (y[i] - yl) / rise};
+      }
+    }
+    const seg = (a, b) => { let p = Infinity, q = -Infinity; for (let i = a; i <= b; i++) { p = Math.min(p, x[i]); q = Math.max(q, x[i]); } return q - p; };
+    let drift = 0;
+    if (d1 != null && s > d1) { let p = Infinity, q = -Infinity; for (let i = d1; i <= s; i++) { p = Math.min(p, y[i]); q = Math.max(q, y[i]); } drift = q - p; }
+    const face = pose?.face || 1;
+    return {
+      iPrev, d0, d1, iLow, s, e, pk, rom: y[e] - y[s], tUp, held, holds, mcv: (y[e] - y[s]) / Math.max(0.05, tUp - held), pcv: v[pk],
+      tDown: d0 != null ? (d1 - d0) / fs : null, vDown: d0 != null ? (y[d0] - y[d1]) / Math.max(0.05, (d1 - d0) / fs) : null,
+      pause: d1 != null ? Math.max(0, (s - d1) / fs) : null, drift, stick,
+      xRange: seg(d0 ?? s, e), xNet: (x[e] - x[s]) * face, top: y[e],
+    };
+  }
+  if (reps.length && !L.down) reps[0].pause = null; // the first pull has no previous touchdown to time
+  // A walkout or re-rack is shorter than a real rep.
+  const med = reps.length ? median(reps.map(r => r.rom)) : 0, good = reps.filter(r => r.rom > med * 0.6);
+  good.forEach((r, i) => { r.n = i + 1; r.pose = pose && poseAtRep(pose, r, o, y, x, T); });
+  if (!good.length) return {error: 'No full reps found between the start and end marks. Check the lift type and that the circle follows the plate.', t0, fs, n, x, y, v, pose, warn, reps: []};
+  const best = Math.max(...good.map(r => r.mcv));
+  const v1 = o.v1 ?? L.v1, perRep = o.perRep ?? L.perRep;
+  good.forEach(r => {
+    r.loss = 1 - r.mcv / best;
+    r.rir = Math.max(0, (r.mcv - v1) / perRep);
+    r.rpe = Math.max(5, Math.round((10 - r.rir) * 2) / 2);
+    r.pauseKind = pauseKind(r.pause);
+  });
+  const last = good.at(-1);
+  return {t0, fs, n, x, y, v, T, pose, reps: good, best, last, warn, scale, maxes: maxes(o.load, good.length, last.rir, o.rpe)};
+}
+export function pauseKind(p) { return p == null ? null : p < 0.3 ? 'Touch and go' : p < 0.6 ? 'Brief stop' : p < 2 ? 'Paused' : 'Long pause'; }
+
+// rpeOverride: the lifter's own call, which beats the speed estimate.
+export function maxes(load, reps, rir, rpeOverride) {
+  const r = rpeOverride ? 10 - rpeOverride : Math.min(5, rir), at = q => load / pctOfMax(reps + Math.max(0, q));
+  const spread = rpeOverride ? 0.5 : 1;
+  const one = at(r), low = at(r - spread), high = at(r + spread);
+  return {one, low, high, rough: !rpeOverride && rir > 4.5, far: reps + r > 10,
+    table: [1, 2, 3, 4, 5].map(k => ({reps: k, max: one * pctOfMax(k), low: low * pctOfMax(k), high: high * pctOfMax(k)}))};
+}
+
+// ---------- body ----------
+const J = {shoulder: 11, elbow: 13, wrist: 15, hip: 23, knee: 25, ankle: 27, heel: 29, toe: 31};
+function poseSeries(raw, o, scale, t0, n, fs) {
+  const fr = raw.frames.filter(f => f.lm), slow = o.slow || 1;
+  if (fr.length < 15) return null;
+  const vis = s => mean(fr.map(f => mean([11, 23, 25, 27].map(j => f.lm[j + s].v)))), side = vis(0) >= vis(1) ? 0 : 1;
+  const torso = median(fr.map(f => Math.hypot(f.lm[33].x - f.lm[34].x, f.lm[33].y - f.lm[34].y)));
+  const wide = median(fr.map(f => Math.abs(f.lm[11].x - f.lm[12].x))) / (torso || 1);
+  const view = o.lift === 'bench' ? (torso * scale > 0.3 ? 'side' : 'front') : wide > 0.62 ? 'front' : wide > 0.38 ? 'angled' : 'side';
+  const p = {};
+  for (const k in J) {
+    const seen = fr.filter(f => f.lm[J[k] + side].v > 0.3), use = seen.length > fr.length * 0.3 ? seen : fr;
+    const t = use.map(f => f.vt / slow), a = resample(t, use.map(f => (f.lm[J[k] + side].x - cx(f)) * scale), t0, n, fs), b = resample(t, use.map(f => (cy(f) - f.lm[J[k] + side].y) * scale), t0, n, fs);
+    if (!a) return null;
+    p[k] = {x: lowpass(a, fs, 4), y: lowpass(b, fs, 4), conf: mean(fr.map(f => f.lm[J[k] + side].v))};
+  }
+  const at = (k, i) => [p[k].x[i], p[k].y[i]], ang = (a, b, c) => Float64Array.from({length: n}, (_, i) => angle(at(a, i), at(b, i), at(c, i)));
+  const face = o.lift === 'bench' ? Math.sign(median(fr.map(f => f.lm[33].x - f.lm[34].x))) || 1
+    : Math.sign(median(fr.map(f => f.lm[31 + side].x - f.lm[29 + side].x))) || 1;
+  const tall = fr.map(f => Math.max(f.lm[29].y, f.lm[30].y) - f.lm[0].y).sort((a, b) => a - b), height = tall[Math.floor(tall.length * .95)] * scale * 1.08;
+  // Body and plate at different distances from the camera: bar-to-foot distances mean nothing.
+  const skew = o.lift !== 'bench' && (height < 1.4 || height > 2.2);
+  return {p, at, height, skew, side: side ? 'right' : 'left', view, face,
+    knee: ang('hip', 'knee', 'ankle'), hip: ang('shoulder', 'hip', 'knee'), elbow: ang('shoulder', 'elbow', 'wrist'),
+    lean: Float64Array.from({length: n}, (_, i) => Math.atan2(Math.abs(p.shoulder.x[i] - p.hip.x[i]), p.shoulder.y[i] - p.hip.y[i]) * 180 / Math.PI)};
+}
+function poseAtRep(P, r, o, y, x) {
+  const p = P.p, mid = i => (p.heel.x[i] + p.toe.x[i]) / 2, out = {};
+  const span = (a, b, f) => { let m = -Infinity; for (let i = a; i <= b; i++) m = Math.max(m, f(i)); return m; };
+  if (o.lift === 'squat') {
+    out.depth = p.knee.y[r.iLow] - p.hip.y[r.iLow];               // + = hip joint below knee joint
+    out.knee = P.knee[r.iLow]; out.lean = P.lean[r.iLow];
+    const half = r.s + Math.round((r.e - r.s) * 0.5);
+    out.leanGain = span(r.s, half, i => P.lean[i]) - P.lean[r.s];
+    let m = r.s; for (let i = r.d0 ?? r.s; i <= r.e; i++) if (Math.abs(x[i] - mid(i)) > Math.abs(x[m] - mid(m))) m = i;
+    out.foot = (x[m] - mid(m)) * P.face; out.footI = m;
+  } else if (o.lift === 'deadlift') {
+    out.lean = P.lean[r.s]; out.knee = P.knee[r.s];
+    let q = r.s; while (q < r.e && y[q] < y[r.s] + (y[r.e] - y[r.s]) * 0.3) q++;
+    const hip = p.hip.y[q] - p.hip.y[r.s], sh = p.shoulder.y[q] - p.shoulder.y[r.s];
+    out.shoot = sh > 0.02 ? hip / sh : null; out.shootI = q;
+    out.lockKnee = P.knee[r.e]; out.lockHip = P.hip[r.e];
+    out.foot = (x[r.s] - mid(r.s)) * P.face; out.footI = r.s;
+  } else {
+    out.elbow = P.elbow[r.iLow]; out.lockElbow = span(r.e - 2, r.e, i => P.elbow[i]);
+    out.forearm = Math.atan2(Math.abs(p.wrist.x[r.iLow] - p.elbow.x[r.iLow]), Math.abs(p.wrist.y[r.iLow] - p.elbow.y[r.iLow])) * 180 / Math.PI;
+    out.touch = (p.shoulder.x[r.iLow] - x[r.iLow]) * P.face;      // + = touches toward the feet from the shoulder
+    let a = Infinity, b = -Infinity; for (let i = r.s; i <= r.e; i++) { a = Math.min(a, p.hip.y[i]); b = Math.max(b, p.hip.y[i]); }
+    out.hipLift = b - p.hip.y[r.s];
+  }
+  return out;
+}
+// Plain-language checks for one rep.
+export function checks(res, r, o) {
+  const q = r.pose, P = res.pose, out = [], cm = v => Math.abs(v * 100).toFixed(0) + ' cm', deg = v => v.toFixed(0) + '°';
+  const add = (name, value, state, note, i) => out.push({name, value, state, note, i});
+  if (!q || P.view === 'front') return out;
+  if (o.lift === 'squat') {
+    add('Depth', q.depth >= 0 ? cm(q.depth) + ' below' : cm(q.depth) + ' above', q.depth > 0.02 ? 'good' : q.depth > -0.04 ? 'close' : 'fix',
+      'Hip joint against knee joint at the bottom. Judges use the hip crease and the top of the knee, so treat anything within 4 cm as unsettled.', r.iLow);
+    add('Chest position out of the hole', q.leanGain < 1 ? 'Held' : 'Tips ' + deg(q.leanGain), q.leanGain < 6 ? 'good' : q.leanGain < 12 ? 'close' : 'fix',
+      q.leanGain < 6 ? 'Hips and shoulders rise together.' : 'Hips rise faster than the shoulders, which turns the drive into a good morning.', r.s);
+    if (!P.skew) add('Bar over mid-foot', cm(q.foot) + (q.foot >= 0 ? ' forward' : ' back'), Math.abs(q.foot) < 0.05 ? 'good' : Math.abs(q.foot) < 0.09 ? 'close' : 'fix', 'The furthest the bar gets from the middle of the foot during the rep.', q.footI);
+    add('Torso lean at the bottom', deg(q.lean), 'info', 'Measured from vertical. Compare reps with each other, since build and bar position set the baseline.', r.iLow);
+    add('Knee angle at the bottom', deg(q.knee), 'info', 'A straight leg is 180°.', r.iLow);
+  } else if (o.lift === 'deadlift') {
+    if (q.shoot != null) add('Hips against shoulders off the floor', q.shoot.toFixed(1) + '×', q.shoot < 1.4 ? 'good' : q.shoot < 2 ? 'close' : 'fix',
+      q.shoot < 1.4 ? 'Hips and shoulders leave together.' : 'The hips rise before the bar does. Start with them higher, or push longer before pulling.', q.shootI);
+    if (!P.skew) add('Bar over mid-foot at the start', cm(q.foot) + (q.foot >= 0 ? ' forward' : ' back'), Math.abs(q.foot) < 0.05 ? 'good' : Math.abs(q.foot) < 0.09 ? 'close' : 'fix', 'The bar should break the floor over the middle of the foot.', q.footI);
+    add('Lockout', `knee ${deg(q.lockKnee)}, hip ${deg(q.lockHip)}`, q.lockKnee > 162 && q.lockHip > 160 ? 'good' : q.lockKnee > 152 && q.lockHip > 150 ? 'close' : 'fix', 'Both should approach 180° with the shoulders back. Baggy clothing and plates in front of the body lower this reading.', r.e);
+    add('Torso lean at the start', deg(q.lean), 'info', 'Measured from vertical.', r.s);
+  } else {
+    add('Lockout', 'elbow ' + deg(q.lockElbow), q.lockElbow > 160 ? 'good' : q.lockElbow > 148 ? 'close' : 'fix', 'Elbows should finish close to 180°.', r.e);
+    add('Hips on the bench', q.hipLift < 0.02 ? 'Still' : 'Rise ' + cm(q.hipLift), q.hipLift < 0.03 ? 'good' : q.hipLift < 0.06 ? 'close' : 'fix', 'How far the hips rise during the press. Lifting off the bench is a failed attempt.', r.s);
+    add('Forearm at the chest', deg(q.forearm) + ' off vertical', q.forearm < 12 ? 'good' : q.forearm < 22 ? 'close' : 'fix', 'The wrist should be stacked over the elbow.', r.iLow);
+    add('Touch point', cm(q.touch) + (q.touch >= 0 ? ' below' : ' above') + ' the shoulder', 'info', 'Distance along the body from the shoulder joint to where the bar touches.', r.iLow);
+  }
+  return out;
+}
+
+// ---------- log ----------
+function fit(xs, ys) {
+  const mx = mean(xs), my = mean(ys), sxx = xs.reduce((s, v) => s + (v - mx) ** 2, 0);
+  const b = xs.reduce((s, v, i) => s + (v - mx) * (ys[i] - my), 0) / sxx; return {a: my - b * mx, b};
+}
+// Lifter's own speed-to-RPE line, from sets where they logged an RPE themselves.
+export function calibrate(sets, lift) {
+  const s = sets.filter(q => q.lift === lift && q.myRpe >= 6 && q.lastV > 0);
+  if (s.length < 4 || new Set(s.map(q => q.myRpe)).size < 2) return null;
+  const f = fit(s.map(q => 10 - q.myRpe), s.map(q => q.lastV));
+  return f.b > 0.015 && f.b < 0.25 && f.a > 0.03 && f.a < 0.5 ? {v1: f.a, perRep: f.b, n: s.length} : null;
+}
+// Load-velocity profile: fastest rep of each set against load, extended to the 1RM speed.
+export function profile(sets, lift, v1) {
+  const s = sets.filter(q => q.lift === lift && q.kg > 0 && q.bestV > 0), kg = s.map(q => q.kg);
+  if (s.length < 3 || Math.min(...kg) > Math.max(...kg) * 0.85) return null;
+  const f = fit(kg, s.map(q => q.bestV)); if (f.b >= 0) return null;
+  const one = (v1 - f.a) / f.b;
+  return one > Math.max(...kg) * 0.95 && one < Math.max(...kg) * 1.8 ? {...f, one, n: s.length} : null;
+}
+export function loadPlates(total, bar, collars, unit) {
+  const sizes = unit === 'kg' ? [25, 20, 15, 10, 5, 2.5, 1.25, 0.5, 0.25] : [45, 35, 25, 10, 5, 2.5, 1.25];
+  let side = (total - bar - collars) / 2; const out = [];
+  if (side < -1e-6) return {out, rest: side * 2};
+  for (const s of sizes) while (side >= s - 1e-6) { out.push(s); side -= s; }
+  return {out, rest: side * 2};
+}

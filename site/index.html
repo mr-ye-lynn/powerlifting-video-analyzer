@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Powerlifting video analyzer</title>
+<meta name="claude:search" content="A powerlifting video analyzer for squat, bench press and deadlift, like a velocity-based training or bar path app. Choose a lifting video, put a circle on the plate, and it tracks the bar and 35 body points, then shows bar speed, bar path, pause length, estimated RPE and 1 to 5 rep maxes. Dark video stage, a plate-red results band and white charts. Opens on a simulated paused squat set.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@600;700&family=Barlow:wght@400;500;600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#151617);--ink:light-dark(#17191b,#f1f1ef);--dim:light-dark(#5b6064,#a9adb0);--line:light-dark(#dcdddd,#35383a);--up:light-dark(#d3303f,#e0525c);--down:light-dark(#1f5fbf,#4f8fe6);--wash:light-dark(#f1f1f0,#212325);--good:light-dark(#10703a,#5fc58a);--close:light-dark(#855300,#e0ac45);--fix:light-dark(#b01c2b,#ff8a90)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Barlow,"Helvetica Neue",Arial,sans-serif;overflow-x:clip}
+h1,h2,.big{font-family:"Barlow Semi Condensed",Barlow,"Arial Narrow",sans-serif;line-height:1.08;margin:0;font-weight:700;text-wrap:balance}
+h1{font-size:26px}h2{font-size:32px}p{margin:0;max-width:68ch}
+.band{padding:clamp(24px,3.6vw,52px) max(4vw,16px)}.in{max-width:1240px;margin:auto}
+.stage{background:#17191b;color:#f1f1ef;color-scheme:dark;padding-top:18px}
+.top{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;justify-content:space-between;margin-bottom:14px}
+.work{display:grid;gap:22px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:880px){.work{grid-template-columns:minmax(0,1fr) 330px}}
+.view{background:#0c0d0e;position:relative}#cv{margin:auto}
+#cv{display:block;height:auto;touch-action:pan-y;outline-offset:-3px}
+#cv.setup{touch-action:none;cursor:move}
+video{position:absolute;width:2px;height:2px;opacity:.01;pointer-events:none;left:0;top:0}
+button,select,input[type=number],.file{font:inherit;min-height:44px;border:1px solid #5a5f63;background:#25282a;color:inherit;border-radius:6px;padding:0 13px}
+.light button,.light select{background:var(--bg);border-color:var(--line)}
+button,.file,select,input[type=range],input[type=checkbox]{cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+.go{background:#c8202f;border-color:#c8202f;color:#fff;font-weight:600}
+.file{display:inline-flex;align-items:center;position:relative}.file input{position:absolute;inset:0;opacity:0;width:100%;cursor:pointer}
+:focus-visible,.file:focus-within{outline:3px solid #6ea8ff;outline-offset:2px}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}.ctl input[type=range]{flex:1 1 160px}
+input[type=range]{width:100%;min-height:32px;accent-color:#e0525c;margin:0}
+.panel{display:grid;gap:13px;align-content:start}
+.panel label,.f{display:grid;gap:4px;font-size:14px;color:#b9bdc0}.panel label>*,.f>*{color:#f1f1ef;font-size:16px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.seg{display:flex}.seg button{flex:1;border-radius:0;margin-left:-1px;padding:0 6px}.seg button:first-child{border-radius:6px 0 0 6px;margin:0}.seg button:last-child{border-radius:0 6px 6px 0}
+.seg [aria-pressed=true]{background:#f1f1ef;color:#17191b;border-color:#f1f1ef;font-weight:600}
+.light .seg [aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.panel .chk{display:flex;gap:9px;align-items:center;min-height:44px}.chk input{width:20px;height:20px;margin:0;accent-color:#e0525c}
+#barbell{width:100%;height:112px;display:block}#plates{font-size:14px;color:#b9bdc0}
+#status{min-height:24px;font-size:15px}#status.bad{color:#ff9aa0}progress{width:100%;height:8px;accent-color:#e0525c}
+details summary{cursor:pointer;min-height:36px;display:flex;align-items:center;font-size:15px}details summary::before{content:"+";width:1.1em;font-weight:600}details[open] summary::before{content:"–"}
+.nums{background:#c8202f;color:#fff}
+.nums .in{display:grid;gap:22px 34px;grid-template-columns:repeat(2,minmax(0,1fr))}.nums h2{grid-column:1/-1}
+@media(min-width:760px){.nums .in{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.big{font-size:clamp(38px,5vw,60px)}.big small{font-size:.42em;font-weight:600}.nums .k{font-weight:600}.nums .s{font-size:15px}
+.sec{border-top:1px solid var(--line)}.head{display:flex;flex-wrap:wrap;gap:12px 24px;justify-content:space-between;align-items:end;margin-bottom:20px}.head p{margin-top:6px;color:var(--dim)}
+.cols{display:grid;gap:30px 44px}@media(min-width:880px){.cols{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+svg{display:block;width:100%;overflow:visible}svg text{font:13px Barlow,Arial,sans-serif;fill:var(--dim)}svg .hit{cursor:pointer}
+.key{display:flex;flex-wrap:wrap;gap:4px 18px;font-size:14px;color:var(--dim);margin-bottom:8px}.key i{display:inline-block;width:18px;height:3px;vertical-align:middle;margin-right:6px}.key i.sq{height:12px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{text-align:right;padding:9px 10px;border-bottom:1px solid var(--line);white-space:nowrap}th{font-weight:500;font-size:14px;color:var(--dim)}th:first-child,td:first-child{text-align:left;padding-left:0}tr[aria-selected=true] td{background:var(--wash)}
+td button{min-height:34px;min-width:44px}
+.row{display:grid;grid-template-columns:58px minmax(0,1fr) 112px;gap:12px;align-items:center;padding:8px 0}.trk{position:relative;height:22px}.trk b{position:absolute;inset:0 auto 0 0;background:var(--down);border-radius:0 4px 4px 0}.trk u{position:absolute;top:-4px;bottom:-4px;width:0;border-left:2px dashed var(--dim)}.row>div:last-child{text-align:right}.seg button{white-space:nowrap}.row strong{font-size:19px;font-variant-numeric:tabular-nums}.row span.r{color:var(--dim);font-size:14px;display:block;text-align:right}
+.check{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 14px;padding:12px 0;border-bottom:1px solid var(--line)}.check p{grid-column:1/-1;font-size:15px;color:var(--dim)}.check button{min-height:36px;padding:0 10px}.tag{font-weight:600}.good{color:var(--good)}.close{color:var(--close)}.fix{color:var(--fix)}
+.warn{background:var(--wash);padding:12px 16px;margin-bottom:20px}.warn p+p{margin-top:6px}
+#tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--bg);padding:7px 10px;border-radius:5px;font-size:14px;line-height:1.35;white-space:pre-line;max-width:240px}
+.note{color:var(--dim);font-size:15px}[hidden]{display:none!important}
+a{color:inherit}
+@media(max-width:600px){h2{font-size:27px}table{font-size:14px}th,td{padding:8px 7px}td:first-child,th:first-child{position:sticky;left:0;background:var(--bg)}}
+</style></head><body>
+<section class="band stage"><div class="in">
+ <div class="top"><h1>Powerlifting video analyzer</h1><div class="ctl" style="margin:0"><label class="file go">Choose a video<input id="file" type="file" accept="video/*"></label><button id="sampleBtn" hidden>Show the sample set</button></div></div>
+ <div class="work">
+  <div>
+   <div class="view"><video id="vid" muted playsinline preload="auto"></video><canvas id="cv" width="960" height="720" tabindex="0" aria-label="Lift with the bar path and 35 body points drawn on it. Space plays, arrow keys step one frame."></canvas></div>
+   <div class="ctl" id="playCtl"><button id="play">Play</button><button id="prevF" aria-label="Back one frame">‹</button><button id="nextF" aria-label="Forward one frame">›</button><input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Position in the video"><select id="rate" aria-label="Playback speed"><option value="0.25">¼ speed</option><option value="0.5">½ speed</option><option value="1" selected>Full speed</option></select></div>
+   <div class="ctl" id="layers"><label class="chk ctl" style="margin:0 12px 0 0"><input type="checkbox" id="showBody" checked>Body points</label><label class="chk ctl" style="margin:0 12px 0 0"><input type="checkbox" id="showPath" checked>Bar path</label><label class="chk ctl" style="margin:0 12px 0 0"><input type="checkbox" id="showHud" checked>Speed and weight</label></div>
+   <div id="setup" hidden>
+    <div class="two" style="margin-top:12px"><label class="f">Start of the set<input type="range" id="t0" min="0" max="1000" value="0"></label><label class="f">End of the set<input type="range" id="t1" min="0" max="1000" value="1000"></label></div>
+    <div class="ctl"><label class="f" style="flex:1 1 180px">Circle size<input type="range" id="cr" min="10" max="400" value="80"></label><button id="find">Find the plate again</button></div>
+   </div>
+  </div>
+  <div class="panel">
+   <div class="seg" id="lift" role="group" aria-label="Lift"><button data-v="squat">Squat</button><button data-v="bench">Bench</button><button data-v="deadlift">Deadlift</button></div>
+   <div><svg id="barbell" role="img" aria-label="Loaded barbell"></svg><div id="plates"></div></div>
+   <div class="two"><label>Weight on the bar<input id="load" type="number" inputmode="decimal" min="0" step="any"></label><div class="f"><span style="font-size:14px;color:#b9bdc0">Unit</span><div class="seg" id="unit" role="group" aria-label="Unit"><button data-v="kg">kg</button><button data-v="lb">lb</button></div></div></div>
+   <div class="two"><label>Pause to hit, seconds<input id="pauseT" type="number" inputmode="decimal" min="0" max="10" step="0.1"></label><label>Your RPE<select id="myRpe"><option value="">From speed</option><option>10</option><option>9.5</option><option>9</option><option>8.5</option><option>8</option><option>7.5</option><option>7</option><option>6.5</option><option>6</option></select></label></div>
+   <details><summary>Camera, plates and tracking</summary><div class="panel">
+    <div class="two"><label>Bar<select id="barW"></select></label><label class="chk"><input type="checkbox" id="collars">2.5 kg collars</label></div>
+    <label>Circled plate diameter, mm<input id="plateMm" type="number" inputmode="decimal" min="100" max="600"></label>
+    <label>Slow-motion clip<select id="slow"><option value="1">No, plays at real speed</option><option value="2">2× slower than real</option><option value="4">4× slower than real</option><option value="8">8× slower than real</option></select></label>
+    <label>Frames measured per second<select id="fps"><option value="30">30</option><option value="60">60, takes twice as long</option></select></label>
+    <label>Follow the bar by<select id="src"><option value="plate">The circled plate</option><option value="hands">The lifter’s hands</option></select></label>
+    <label>Body tracking<select id="model"><option value="full">Standard</option><option value="heavy">More accurate, slower, 31 MB</option></select></label>
+    <label class="chk"><input type="checkbox" id="steady">Correct for a moving camera</label>
+    <label class="chk"><input type="checkbox" id="crowd">Other people in the shot</label></div></details>
+   <button class="go" id="run" hidden>Analyze the set</button><button id="cancel" hidden>Stop</button>
+   <progress id="prog" max="1" value="0" hidden></progress><div id="status" role="status"></div>
+  </div>
+ </div></div></section>
+<div id="results">
+<section class="band nums"><div class="in" id="nums"></div></section>
+<section class="band light"><div class="in"><div id="warn"></div>
+ <div class="head"><div><h2>Bar speed</h2><p>Tap a rep to replay it. RPE is the estimate if the set had ended on that rep.</p></div><div class="ctl" style="margin:0"><button id="csv" hidden>Save as CSV</button></div></div>
+ <div class="scroll"><table id="reps"></table></div>
+ <div class="key" style="margin-top:26px"><span><i class="sq" style="background:var(--up);opacity:.3"></i>Bar going up</span><span><i class="sq" style="background:var(--dim);opacity:.4"></i>Pause</span></div><svg id="speed" height="250" role="img" aria-label="Bar speed over time"></svg></div></section>
+<section class="band sec light"><div class="in cols">
+ <div><div class="head"><div><h2>Bar path</h2><p id="pathNote"></p></div></div><div class="key"><span><i style="background:var(--down)"></i>Down</span><span><i style="background:var(--up)"></i>Up</span></div><svg id="path" height="360" role="img" aria-label="Bar path for each rep, side by side"></svg></div>
+ <div><div class="head"><div><h2>Pause reps</h2><p id="pauseNote"></p></div></div><div id="pauses"></div></div></div></section>
+<section class="band sec light"><div class="in"><div class="head"><div><h2>Body position</h2><p id="bodyNote"></p></div><div class="seg" id="repSeg" role="group" aria-label="Rep"></div></div>
+ <div class="cols"><div id="checks"></div><div><div class="key" id="angKey"></div><svg id="angles" height="300" role="img" aria-label="Joint angles over time"></svg></div></div></div></section>
+<section class="band sec light"><div class="in cols">
+ <div><div class="head"><div><h2>Suggested 1 to 5 rep maxes</h2><p id="maxNote"></p></div><label class="note">Show weights for <select id="target"><option value="10">RPE 10, the max</option><option value="9">RPE 9</option><option value="8">RPE 8</option><option value="7">RPE 7</option></select></label></div><div id="maxes"></div></div>
+ <div><div class="head"><div><h2>Training log</h2><p id="logNote">Save sets with your own RPE and the estimates switch to your personal speeds.</p></div><button id="save">Save this set</button></div><div id="profile"></div><div class="scroll"><table id="log"></table></div><div id="undo" class="ctl" hidden><span>Set removed.</span><button id="undoBtn">Undo</button></div></div></div></section>
+</div>
+<section class="band sec"><div class="in"><h2>How it measures</h2><div class="cols" style="margin-top:16px"><div class="panel"><p><strong>Filming.</strong> Put the phone on something solid, level with the bar at mid-rep, square to the side of the lifter and 3 to 5 metres away. Keep the whole body and the near plate in view. If the camera moves, its movement is measured from the background and taken out, but a still phone is more accurate.</p><p><strong>Speed.</strong> The circled plate sets the scale and is followed frame by frame. Mean speed covers the way up only, leaving out any hold partway.</p><p><strong>Privacy.</strong> The video is analyzed on this device and never uploaded.</p></div>
+<div class="panel"><p><strong>35 body points.</strong> 33 come from Google’s MediaPipe pose model. The base of the neck and the centre of the pelvis are worked out from the shoulders and hips.</p><p><strong>RPE and maxes.</strong> RPE compares the last rep with typical speeds at a 1RM: squat 0.23, bench 0.10 and deadlift 0.14 m/s, from <a href="https://pubmed.ncbi.nlm.nih.gov/27243918/">Helms and colleagues’ 2017 study of powerlifters</a>. Each rep in reserve adds 0.107 m/s on squat and 0.093 on bench, fitted to averages from <a href="https://peerj.com/articles/19797/">a 2025 study of 19 trained lifters</a>. Deadlift, 0.065, is a rougher estimate. Your log replaces all three. People vary, so read RPE as give or take one. Maxes come from the common reps and RPE percentage chart.</p></div></div></div></section>
+<div id="tip" hidden></div>
+<script type="module" src="app.js"></script>
+</body></html>
