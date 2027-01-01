@@ -1,5 +1,7 @@
 import {LIFTS, analyze, checks, score, gradable, tipFor, calibrate, profile, loadPlates, pctOfMax, heldFor, maxes, live, phaseAt, startOf, moment, indexAt, shift, biggestGap, PHASES} from './core.js';
-import {Gray, PlateTracker, CameraTracker, findPlate} from './track.js';
+import {Gray, PlateTracker, CameraTracker, findPlate, follow, followCircles} from './track.js';
+import {openFrames, readFrames} from './frames.js';
+import {findLift, closeUps, addPeople, setSpan, expect, cropFor, pickLifter} from './people.js';
 import {sampleSet} from './sample.js';
 import {C, FONTS, SIDE, TOP, drawPanel} from './panel.js';
 const $ = i => document.getElementById(i), NS = 'http://www.w3.org/2000/svg', KG = 0.45359237;
@@ -7,11 +9,11 @@ const el = (t, a = {}, ...kids) => { const e = document.createElement(t); for (c
 const sv = (p, t, a = {}, text) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); if (text != null) e.textContent = text; p.append(e); return e; };
 const fmt = (v, d = 2) => v == null || !isFinite(v) ? '–' : v.toFixed(d);
 
-const S = {lift: 'squat', unit: 'kg', load: 160, paused: false, count: 1, barW: 20, collars: true, plateMm: 450, slow: 1, fps: 30, src: 'plate', model: 'full', crowd: false, steady: true};
+const S = {lift: 'squat', unit: 'kg', load: 160, paused: false, count: 1, barW: 20, collars: true, plateMm: 450, slow: 1, fps: 30, src: 'plate', model: 'full', steady: true};
 const mySet = {}; // what the person last typed, kept apart from the sample's numbers
 try { const q = JSON.parse(localStorage.getItem('lift-settings') || '{}'); for (const k in q) if (k in S) mySet[k] = q[k]; } catch {}
 const keep = () => { if (isSample) return; Object.assign(mySet, S); try { localStorage.setItem('lift-settings', JSON.stringify(S)); } catch {} };
-let isSample = true, raw = sampleSet(), res = null, rep = 0, vt = 0, playing = false, stopAt = null, setup = null, busy = false, url = null, clip = null, tab = 'score', sets = [], saved = false;
+let isSample = true, raw = sampleSet(), res = null, rep = 0, vt = 0, playing = false, stopAt = null, setup = null, busy = false, scan = null, found = null, picked = {}, url = null, clip = null, tab = 'score', sets = [], saved = false;
 const vid = $('vid'), cv = $('cv'), screen = cv.getContext('2d'), pc = $('panel');
 let g = screen; // what the drawing functions below draw on
 const onto = (ctx, fn) => { const was = g; g = ctx; try { fn(); } finally { g = was; } };
@@ -23,7 +25,7 @@ function showSettings() {
   for (const id of ['lift', 'unit']) for (const b of $(id).children) { b.setAttribute('aria-pressed', b.dataset.v === S[id]); b.disabled = id === 'lift' && isSample && b.dataset.v !== 'squat'; }
   $('barW').replaceChildren(...(S.unit === 'kg' ? [20, 15, 25] : [45, 35, 55]).map(v => el('option', {value: v, text: v + ' ' + S.unit})));
   for (const id of ['load', 'count', 'barW', 'plateMm', 'slow', 'fps', 'src', 'model']) $(id).value = S[id];
-  for (const id of ['paused', 'collars', 'crowd', 'steady']) $(id).checked = S[id];
+  for (const id of ['paused', 'collars', 'steady']) $(id).checked = S[id];
   summary(); drawBarbell();
 }
 function summary() {
@@ -34,14 +36,14 @@ const changed = () => { summary(); drawBarbell(); keep(); recompute(); };
 for (const id of ['lift', 'unit']) $(id).addEventListener('click', e => {
   const v = e.target.dataset.v; if (!v || v === S[id]) return;
   if (id === 'unit') { S.load = Math.round(S.load * (v === 'lb' ? 1 / KG : KG) * 2) / 2; S.barW = v === 'kg' ? 20 : 45; }
-  S[id] = v; showSettings(); keep(); recompute();
+  if (id === 'lift') picked.lift = true; S[id] = v; showSettings(); keep(); recompute();
 });
 for (const id of ['load', 'barW', 'plateMm', 'slow', 'fps']) $(id).addEventListener('input', () => { const v = parseFloat($(id).value); if (!(v > 0)) return; S[id] = v; changed(); });
 for (const [id, d] of [['less', -1], ['more', 1]]) $(id).onclick = () => { S.load = Math.max(step(), S.load + d * step()); $('load').value = S.load; changed(); };
 $('count').addEventListener('input', () => { const v = Math.round(+$('count').value); if (v >= 1 && v <= 10) { S.count = v; changed(); } });
 for (const [id, d] of [['cLess', -1], ['cMore', 1]]) $(id).onclick = () => { S.count = Math.min(10, Math.max(1, S.count + d)); $('count').value = S.count; changed(); };
 for (const id of ['src', 'model']) $(id).addEventListener('input', () => { S[id] = $(id).value; keep(); });
-for (const id of ['paused', 'collars', 'crowd', 'steady']) $(id).addEventListener('input', () => { S[id] = $(id).checked; changed(); });
+for (const id of ['paused', 'collars', 'steady']) $(id).addEventListener('input', () => { S[id] = $(id).checked; changed(); });
 $('myRpe').addEventListener('input', () => recompute());
 
 // ---------- barbell ----------
@@ -101,7 +103,7 @@ function overlay(t) {
   const stroke = (pts, w, c, edge = '#0b0c0dcc') => { g.lineCap = g.lineJoin = 'round'; for (const [W, k] of [[w + 3, edge], [w, c]]) { g.beginPath(); pts.forEach(p => g.lineTo(...p)); g.lineWidth = W * u; g.strokeStyle = k; g.stroke(); } };
   const dot = ([x, y], s, c, edge = '#15151c', w = 2) => { g.beginPath(); g.arc(x, y, s * u, 0, 7); g.fillStyle = c; g.fill(); if (w) { g.lineWidth = w * u; g.strokeStyle = edge; g.stroke(); } };
   const label = (s, x, y, a = 'center') => { g.font = `600 ${15 * u}px Barlow,Arial,sans-serif`; g.textAlign = a; g.lineWidth = 4 * u; g.strokeStyle = '#0b0c0dcc'; g.strokeText(s, x, y); g.fillStyle = '#fff'; g.fillText(s, x, y); g.textAlign = 'left'; };
-  const tags = $('showTags').checked, q = r && tags ? live(res, r, i, S) : [];
+  const tags = $('showTags').checked, q = r && tags && P?.seen[i] ? live(res, r, i, S) : [];
   if (r && side && tags && (S.lift === 'bench' || !P.skew)) { // reference line
     const p = P.p, x = S.lift === 'bench' ? p.shoulder.x[i] : (p.heel.x[i] + p.toe.x[i]) / 2, [X] = px(x, 0); g.setLineDash([1, 9 * u]); g.lineCap = 'round'; g.lineWidth = 3 * u; g.strokeStyle = '#ffffffcc'; g.beginPath(); g.moveTo(X, cv.height * .06); g.lineTo(X, cv.height * .97); g.stroke(); g.setLineDash([]);
     label(S.lift === 'bench' ? 'shoulder line' : 'mid-foot', X + 8 * u, cv.height * .97, 'left');
@@ -140,14 +142,14 @@ function ghost(r) { if (!$('showGhost').checked || !pair || !res.pose || res.pos
 // ---------- coach panel ----------
 function coach(t, off) { // off: outside the tracked part of the clip
   const i = idx(t), R = res.reps, k = repAt(i), r = R[k], begun = i >= startOf(r, S.lift, res.fs), o = opts(), sec = v => v == null ? '–' : v.toFixed(1) + ' s', done = q => q.checks.filter(c => begun && i >= c.i || q.n - 1 < k);
-  const sc = q => gradable(q.checks) && q.n - 1 <= k ? score(done(q)) : null, end = i >= r.e, when = (v, at = r.e) => begun && i >= at ? v : '–', last = k === R.length - 1, m = maxes(S.load, r.n, r.rir, last ? o.rpe : null);
+  const sc = q => gradable(q.checks) && q.n - 1 <= k ? score(done(q)) : null, end = i >= r.e, when = (v, at = r.e) => begun && i >= at ? v : '–', last = k === R.length - 1, m = maxes(S.load, r.n, r.rir, last ? o.rpe : null, r.sd), left = last && o.rpe ? 10 - o.rpe : r.rir;
   const tipRep = end ? r : R[k - 1], view = {side: 'side view', angled: 'angled view', front: 'front view'}[res.pose?.view] || 'bar only';
-  const nums = [...(S.lift === 'deadlift' ? [] : [['Lowering', when(sec(r.tDown), r.d1 ?? r.e)]]), ['Time up', when(sec(r.tUp))], ['Average speed', when(fmt(r.mcv) + ' m/s')], ['Peak speed', when(fmt(r.pcv) + ' m/s', r.pk)], ['Speed vs rep 1', k ? when((r.mcv >= R[0].mcv ? '+' : '−') + Math.abs(Math.round((r.mcv / R[0].mcv - 1) * 100)) + '%') : '–'], ['RPE', when(last && o.rpe ? String(o.rpe) : r.rpe <= 5 ? '≤5' : String(r.rpe))], ['Estimated 1RM', when(round(m.one) + ' ' + S.unit)]];
+  const nums = [...(S.lift === 'deadlift' ? [] : [['Lowering', when(sec(r.tDown), r.d1 ?? r.e)]]), ['Time up', when(sec(r.tUp))], ['Average speed', when(fmt(r.mcv) + ' m/s')], ['Peak speed', when(fmt(r.pcv) + ' m/s', r.pk)], ['Speed vs rep 1', k ? when((r.mcv >= R[0].mcv ? '+' : '−') + Math.abs(Math.round((r.mcv / R[0].mcv - 1) * 100)) + '%') : '–'], ['Reps left', when(left > 5 ? '5+' : String(Math.round(left)))], ['Estimated 1RM', when(round(m.one) + ' ' + S.unit)]];
   if (S.paused) nums.push(['Pause', when(sec(heldFor(r, S.lift)), S.lift === 'deadlift' ? r.e : r.s)]);
   let lo = Infinity, hi = -Infinity, vm = .1; for (let j = 0; j < res.n; j++) { lo = Math.min(lo, res.y[j]); hi = Math.max(hi, res.y[j]); vm = Math.max(vm, Math.abs(res.v[j])); }
   return {lift: S.lift, title: NAME[S.lift], load: `${S.load} ${S.unit}`, bar: barShapes, sub: `${view}, rep ${k + 1} of ${R.length}`, score: sc(r), phases: PHASES[S.lift].map((p, j) => S.paused && j === 1 && S.lift !== 'deadlift' ? 'pause' : p), phase: phaseAt(res, r, i, S.lift), cur: k,
     reps: R.map(q => ({score: sc(q), states: q.checks.map(c => q.n - 1 < k || q === r && begun && i >= c.i ? c.state : 'wait')})),
-    chart: {y: res.y, v: res.v, n: res.n, i, marks: R.map(q => startOf(q, S.lift, res.fs)), lo, hi, top: hi, vm}, now: i / res.fs, total: (res.n - 1) / res.fs, speed: off ? 0 : res.v[i], nums, live: live(res, r, i, S).map(l => off ? {...l, value: '–', state: 'wait'} : l),
+    chart: {y: res.y, v: res.v, n: res.n, i, marks: R.map(q => startOf(q, S.lift, res.fs)), lo, hi, top: hi, vm}, now: i / res.fs, total: (res.n - 1) / res.fs, speed: off ? 0 : res.v[i], nums, live: live(res, r, i, S).map(l => off || !res.pose.seen[i] ? {...l, value: '–', state: 'wait'} : l),
     checks: r.checks.map(c => ({...c, state: begun && i >= c.i ? c.state : 'wait'})), tip: tipRep && tipFor(tipRep.checks), hint: !res.pose || res.pose.view === 'front' ? 'Film from the side for joint angles and a score' : ''};
 }
 let hits = [];
@@ -160,6 +162,7 @@ pc.onclick = e => { const b = pc.getBoundingClientRect(), x = e.clientX - b.left
 function drawSetup() {
   const s = setup; g.drawImage(vid, 0, 0, cv.width, cv.height); const u = cv.width / 500;
   for (const [w, c] of [[6, '#0b0c0d'], [3, '#ffd23e']]) { g.strokeStyle = c; g.lineWidth = w * u; g.beginPath(); g.arc(s.x, s.y, s.r, 0, 7); g.moveTo(s.x - s.r * .2, s.y); g.lineTo(s.x + s.r * .2, s.y); g.moveTo(s.x, s.y - s.r * .2); g.lineTo(s.x, s.y + s.r * .2); g.stroke(); }
+  if (found?.lifter) { const q = expect(found.lifter, tOf('t0')).filter(p => p.v > .3), xs = q.map(p => p.x), ys = q.map(p => p.y); if (q.length > 7) { g.strokeStyle = C.good; g.lineWidth = 3 * u; g.strokeRect(Math.min(...xs) - 12 * u, Math.min(...ys) - 12 * u, Math.max(...xs) - Math.min(...xs) + 24 * u, Math.max(...ys) - Math.min(...ys) + 24 * u); } }
   g.fillStyle = '#ffd23e'; g.strokeStyle = '#0b0c0d'; g.lineWidth = 2 * u; g.beginPath(); g.arc(s.x + s.r, s.y, 8 * u, 0, 7); g.fill(); g.stroke();
 }
 function paint() {
@@ -218,29 +221,22 @@ async function bytes(u, on) { const r = await fetch(u); if (!r.ok) throw Error('
 let loading = null;
 const realGpu = () => { try { const c = document.createElement('canvas').getContext('webgl2'), x = c.getExtension('WEBGL_debug_renderer_info'), n = c.getParameter(x ? x.UNMASKED_RENDERER_WEBGL : c.RENDERER); c.getExtension('WEBGL_lose_context')?.loseContext(); return !/swiftshader|llvmpipe|software/i.test(n); } catch { return false; } };
 function getModel(on = () => {}) {
-  const key = S.model + (S.crowd ? 4 : 1); if (landmarker && lmKey === key) return Promise.resolve(landmarker);
+  const key = S.model; if (landmarker && lmKey === key) return Promise.resolve(landmarker);
   if (loading?.key === key) { loading.on = on; return loading.p; }
   const job = {key, on};
   job.p = (async () => {
     const {PoseLandmarker} = await import('./lib/vision_bundle.mjs'), buf = await bytes(`./lib/pose_${S.model}.task`, f => job.on(f));
     const base = new URL('./lib/', import.meta.url).href, files = {wasmLoaderPath: base + 'vision_wasm_internal.js', wasmBinaryPath: base + 'vision_wasm_internal.wasm'};
-    const make = delegate => PoseLandmarker.createFromOptions(files, {baseOptions: {modelAssetBuffer: buf.slice(), delegate}, runningMode: 'VIDEO', numPoses: S.crowd ? 4 : 1});
+    const make = delegate => PoseLandmarker.createFromOptions(files, {baseOptions: {modelAssetBuffer: buf.slice(), delegate}, runningMode: 'VIDEO', numPoses: 1});
     let m; try { m = await make(realGpu() ? 'GPU' : 'CPU'); } catch { m = await make('CPU'); }
     landmarker?.close(); landmarker = m; lmKey = key; return m;
   })().finally(() => { if (loading === job) loading = null; });
   loading = job; return job.p;
 }
-// 33 model points plus neck base and pelvis centre, in video pixels.
-function bodyPoints(canvas, want) {
-  lmClock += 33; const out = landmarker.detectForVideo(canvas, lmClock), W = cv.width, H = cv.height;
-  let best = null, cost = Infinity;
-  for (const P of out.landmarks) {
-    const lm = P.map(p => ({x: p.x * W, y: p.y * H, v: p.visibility ?? 1})), m = (a, b) => ({x: (lm[a].x + lm[b].x) / 2, y: (lm[a].y + lm[b].y) / 2, v: Math.min(lm[a].v, lm[b].v)});
-    lm.push(m(11, 12), m(23, 24)); const h = m(15, 16);
-    const c = (want?.bar ? Math.hypot(h.x - want.bar.x, h.y - want.bar.y) : 0) + (want?.hip ? 1.5 * Math.hypot(lm[34].x - want.hip.x, lm[34].y - want.hip.y) : 0);
-    if (c < cost) { cost = c; best = lm; }
-  }
-  return best;
+// Everyone found in a canvas that shows this part of the video, as 33 model points plus neck base and pelvis centre, in cv pixels.
+function bodies(canvas, {x, y, w, h}, still) {
+  const out = still ? landmarker.detect(canvas) : landmarker.detectForVideo(canvas, lmClock += 33);
+  return out.landmarks.map(P => { const lm = P.map(p => ({x: x + p.x * w, y: y + p.y * h, v: p.visibility ?? 1})), m = (a, b) => ({x: (lm[a].x + lm[b].x) / 2, y: (lm[a].y + lm[b].y) / 2, v: Math.min(lm[a].v, lm[b].v)}); lm.push(m(11, 12), m(23, 24)); return lm; });
 }
 
 // ---------- choosing and setting up a video ----------
@@ -248,7 +244,7 @@ const wc = document.createElement('canvas'), wg = wc.getContext('2d', {willReadF
 const grab = () => { wg.drawImage(vid, 0, 0, wc.width, wc.height); return Gray.from(wg.getImageData(0, 0, wc.width, wc.height)); };
 function mode(m) { // 'results' | 'setup' | 'busy'
   $('results').hidden = pc.hidden = $('playCtl').hidden = $('layers').hidden = $('export').hidden = m !== 'results'; $('setup').hidden = m !== 'setup'; $('soundChip').hidden = isSample;
-  $('setBox').hidden = m === 'busy'; $('setBox').open = m === 'setup'; $('run').hidden = m !== 'setup' && (isSample || m === 'busy'); $('run').className = m === 'setup' ? 'go' : ''; $('run').textContent = m === 'results' ? 'Change trim or plate' : 'Analyze the set';
+  if (m === 'setup') setBox(true); if (m === 'results') setBox(false); $('run').hidden = m !== 'setup' && (isSample || m === 'busy'); $('run').className = m === 'setup' ? 'go' : ''; $('run').textContent = m === 'results' ? 'Fix the tracking' : 'Analyze the set';
   $('cancel').hidden = $('prog').hidden = m !== 'busy'; cv.classList.toggle('setup', m === 'setup'); $('sampleBtn').hidden = isSample;
 }
 $('file').onchange = async () => {
@@ -262,35 +258,95 @@ $('file').onchange = async () => {
   raw = null; res = null; pair = null; const k = Math.min(1, 960 / Math.max(vid.videoWidth, vid.videoHeight));
   wc.width = Math.round(vid.videoWidth * k); wc.height = Math.round(vid.videoHeight * k); const z = Math.min(1600, Math.max(960, vid.videoWidth, vid.videoHeight)) / Math.max(vid.videoWidth, vid.videoHeight); fitCanvas(Math.round(vid.videoWidth * z), Math.round(vid.videoHeight * z));
   $('t0').value = 0; $('t1').value = 1000; $('cr').min = Math.round(Math.min(cv.width, cv.height) * .03); $('cr').max = Math.round(Math.min(cv.width, cv.height) * .45);
-  setup = {x: cv.width / 2, y: cv.height / 2, r: Math.min(cv.width, cv.height) * .15, touched: false}; mode('setup'); await atStart();
+  setup = null; scan = found = null; picked = {}; setBox(true); runDone = auto(); await runDone;
 };
+const setBox = open => { $('setBox').open = open; };
+let sink = null;
+// Frames from a to b as {t, draw}, decoded in order, or by seeking when the browser cannot decode the file itself.
+async function* framesOf(a, b, fps) {
+  if (sink) { try { let n = 0; for await (const f of readFrames(sink, a, b, fps)) { n++; a = f.t + .5 / fps; yield f; } if (n) return; } catch (e) { console.warn(e); } sink = null; }
+  for (let t = a + .5 / fps; t <= b; t += 1 / fps) { const m = await seek(t); yield {t: m ?? t, draw: (c, w, h) => c.drawImage(vid, 0, 0, w, h)}; }
+}
+// Look through the whole clip for the bar, the lifter and the set. If the answer is clear, go straight on to measuring.
+async function auto() {
+  busy = true; stopRun = false; mode('busy'); $('prog').value = 0; let bodyOk = true;
+  try {
+    say('Looking for the lifter. Meanwhile, set the weight on the bar.');
+    try { await getModel(f => { $('prog').value = f * .2; }); await landmarker.setOptions({runningMode: 'IMAGE', numPoses: 4}); } catch (e) { console.warn(e); bodyOk = false; }
+    sink = await openFrames(clip); const D = vid.duration, fps = Math.min(5, 200 / D), N = D * fps, z = Math.min(1, 400 / Math.max(wc.width, wc.height)), c = document.createElement('canvas'), q = c.getContext('2d', {willReadFrequently: true}), full = {x: 0, y: 0, w: cv.width, h: cv.height};
+    c.width = Math.round(wc.width * z); c.height = Math.round(wc.height * z); const s = {frames: [], shots: [], k: cv.width / c.width, bars: []};
+    let i = 0;
+    for await (const f of framesOf(0, D, fps)) {
+      if (stopRun) throw Error('stopped'); f.draw(wg, wc.width, wc.height); q.drawImage(wc, 0, 0, c.width, c.height);
+      s.shots.push({t: f.t, g: Gray.from(q.getImageData(0, 0, c.width, c.height), Uint8Array)}); s.frames.push({t: f.t, people: bodyOk ? bodies(wc, full, true) : []});
+      if (i++ % 3 === 0) { g.drawImage(wc, 0, 0, cv.width, cv.height); $('prog').value = .2 + .5 * i / N; await new Promise(r => setTimeout(r)); }
+    }
+    if (s.shots.length < 8) throw Error('too short');
+    say('Finding the bar. Meanwhile, set the weight on it.');
+    s.bars = (await followCircles(s.shots, async f => { $('prog').value = .7 + .3 * f; await new Promise(r => setTimeout(r)); if (stopRun) throw Error('stopped'); })).map(b => toCv(b, s.k));
+    let f = findLift(s.frames, s.bars);
+    if (f && bodyOk && !(f.sure && f.agree && f.hold > .3)) { // zoom in on the likeliest bars and look for a person there
+      const c2 = document.createElement('canvas'), g2 = c2.getContext('2d');
+      for (const u of closeUps(f, cv.width, cv.height)) {
+        const m = Math.min(1.5, 640 / Math.max(u.box.w, u.box.h)); c2.width = Math.round(u.box.w * m); c2.height = Math.round(u.box.h * m);
+        for await (const p of framesOf(u.from, Math.min(u.to, u.from + 12), fps)) {
+          if (stopRun) throw Error('stopped'); g2.setTransform(m, 0, 0, m, -u.box.x * m, -u.box.y * m); p.draw(g2, cv.width, cv.height);
+          addPeople(s.frames.reduce((a, q) => Math.abs(q.t - p.t) < Math.abs(a.t - p.t) ? q : a), bodies(c2, u.box, true)); await new Promise(r => setTimeout(r));
+        }
+      }
+      f = findLift(s.frames, s.bars);
+    }
+    scan = s; found = f;
+  } catch (e) { if (e.message !== 'stopped') console.error(e); }
+  busy = false; await useFound(); if (found?.sure && !stopRun) return track();
+  mode('setup'); await atStart(); say(!scan ? 'Stopped. Tap the near plate, then press Analyze.' : found ? 'I’m not certain which plate is yours. Tap the middle of the near plate.' : 'I couldn’t find the bar. Tap the middle of the near plate.');
+}
+const toCv = (b, k) => ({...b, r: b.r * k, path: b.path.map(p => ({...p, x: p.x * k, y: p.y * k}))});
+// Take the trim, lift and plate position from what was found.
+async function useFound(keepPlate) {
+  const D = vid.duration, f = found; setup = setup || {x: cv.width / 2, y: cv.height / 2, r: Math.min(cv.width, cv.height) * .15, touched: false};
+  if (!f || !f.sure && !picked.plate) return; if (f.lift && !picked.lift && f.lift !== S.lift) { S.lift = f.lift; showSettings(); }
+  if (!picked.trim) { const s = setSpan({...f, lift: S.lift}, D); $('t0').value = Math.floor(s.from / D * 1000); $('t1').value = Math.ceil(s.to / D * 1000); }
+  if (!keepPlate || !picked.trim) await plateAtStart();
+}
+// Where the found plate is at the start of the trim, fitted to its rim.
+async function plateAtStart() {
+  const b = found?.bar; if (!b) return; const t = tOf('t0'), p = b.ok.reduce((a, q) => Math.abs(q.t - t) < Math.abs(a.t - t) ? q : a), k = cv.width / wc.width, x = p.x + b.cam[p.i].x, y = b.cam[p.i].y - p.y;
+  setup = {...setup, x, y, r: b.r, ready: false}; await seek(t); const q = findPlate(grab(), {x: x / k, y: y / k}, true);
+  if (setup && q && Math.abs(Math.log(q.r * k / b.r)) < .5) Object.assign(setup, {x: q.x * k, y: q.y * k, r: q.r * k}); if (setup) { setup.ready = true; $('cr').value = setup.r; }
+}
+// One tap on the plate is enough to find the lifter, the lift and the set again.
+async function fromTap() {
+  if (!scan) return; const t = tOf('t0'), k = scan.shots.reduce((a, q, i) => Math.abs(q.t - t) < Math.abs(scan.shots[a].t - t) ? i : a, 0), s = setup;
+  const b = toCv(follow(scan.shots, k, {x: s.x / scan.k, y: s.y / scan.k, r: s.r / scan.k, sc: 9}), scan.k), f = findLift(scan.frames, [b, ...scan.bars], picked.person, true); if (!setup) return;
+  if (!f) { if (!(found?.hold > .6)) found = null; say('Plate set. Trim to your set if the clip is long, then press Analyze.'); return; }
+  found = f; picked.plate = true; await useFound(); drawSetup(); say(`Found ${{squat: 'a squat', bench: 'a bench press', deadlift: 'a deadlift'}[S.lift]}, ${plural(setSpan({...f, lift: S.lift}, vid.duration).reps, 'rep')}. Change the lift if that’s wrong, then press Analyze.`);
+}
 const tOf = id => vid.duration * $(id).value / 1000;
 let guessNo = 0;
 async function atStart(force) {
-  const no = ++guessNo; if (force) setup.touched = false;
-  setup.ready = false; await seek(tOf('t0')); if (no !== guessNo || !setup) return;
-  setup.ready = true; const k = cv.width / wc.width;
-  const guess = near => { const p = findPlate(grab(), near); if (p) Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k}); $('cr').value = setup.r; drawSetup(); };
-  if (!setup.touched) guess(); else drawSetup();
-  say('Trim to your set, check the yellow circle on the plate, then press Analyze.');
-  try { // use the hands to choose between plates
-    await getModel(); if (no !== guessNo || !setup || setup.touched || busy) return;
-    wg.drawImage(vid, 0, 0, wc.width, wc.height); const b = bodyPoints(wc); if (b && !setup.touched) guess({x: (b[15].x + b[16].x) / 2 / k, y: (b[15].y + b[16].y) / 2 / k});
-  } catch {}
+  const no = ++guessNo; if (!setup) return; if (force) setup.touched = false; setup.ready = false;
+  if ((found?.sure || picked.plate) && !setup.touched) await plateAtStart(); else { await seek(tOf('t0')); if (no !== guessNo || !setup) return; if (!setup.touched) { const k = cv.width / wc.width, p = findPlate(grab()); if (p) Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k}); $('cr').value = setup.r; } }
+  if (no !== guessNo || !setup) return; setup.ready = true; drawSetup(); say('Tap the near plate or the lifter if either is wrong, then press Analyze.');
 }
-let tmr; $('t0').oninput = () => { if (+$('t0').value > +$('t1').value - 10) $('t0').value = +$('t1').value - 10; clearTimeout(tmr); tmr = setTimeout(() => atStart(true), 160); };
-$('t1').oninput = () => { if (+$('t1').value < +$('t0').value + 10) $('t1').value = +$('t0').value + 10; guessNo++; clearTimeout(tmr); tmr = setTimeout(async () => { await seek(tOf('t1')); if (setup) { g.drawImage(vid, 0, 0, cv.width, cv.height); } }, 120); };
+let tapOn = 'plate'; $('tapSeg').onclick = e => { const v = e.target.dataset.v; if (!v) return; tapOn = v; for (const b of $('tapSeg').children) b.setAttribute('aria-pressed', b.dataset.v === v); $('plateFit').hidden = v !== 'plate'; $('tapNote').textContent = v === 'plate' ? 'The yellow circle should sit on the rim. Drag it, or its dot, if it misses.' : 'The green box should be around the person lifting. Tap them if it isn’t.'; };
+let tmr; $('t0').oninput = () => { picked.trim = true; if (+$('t0').value > +$('t1').value - 10) $('t0').value = +$('t1').value - 10; clearTimeout(tmr); tmr = setTimeout(() => atStart(), 160); if (setup) setup.touched = false; };
+$('t1').oninput = () => { picked.trim = true; if (+$('t1').value < +$('t0').value + 10) $('t1').value = +$('t0').value + 10; guessNo++; clearTimeout(tmr); tmr = setTimeout(async () => { await seek(tOf('t1')); if (setup) { g.drawImage(vid, 0, 0, cv.width, cv.height); } }, 120); };
 $('t1').onchange = () => { clearTimeout(tmr); tmr = setTimeout(async () => { await seek(tOf('t0')); if (setup) { setup.ready = true; drawSetup(); } }, 1200); };
 $('cr').oninput = () => { setup.r = +$('cr').value; setup.touched = true; drawSetup(); }; $('find').onclick = () => atStart(true);
 const at = e => { const b = cv.getBoundingClientRect(); return [(e.clientX - b.left) * cv.width / b.width, (e.clientY - b.top) * cv.height / b.height, cv.width / b.width]; };
 let drag = null;
-cv.addEventListener('pointerdown', e => { if (!setup?.ready) return; const [x, y, k] = at(e), s = setup; drag = Math.hypot(x - s.x - s.r, y - s.y) < 24 * k ? {size: true} : Math.hypot(x - s.x, y - s.y) < s.r + 8 * k ? {dx: s.x - x, dy: s.y - y, tap: [x, y, k]} : {dx: 0, dy: 0, tap: [x, y, k]}; cv.setPointerCapture(e.pointerId); move(e); });
+cv.addEventListener('pointerdown', e => { if (!setup?.ready) return; const [x, y, k] = at(e), s = setup; if (tapOn === 'lifter') return tapLifter(x, y); drag = Math.hypot(x - s.x - s.r, y - s.y) < 24 * k ? {size: true} : Math.hypot(x - s.x, y - s.y) < s.r + 8 * k ? {dx: s.x - x, dy: s.y - y, tap: [x, y, k]} : {dx: 0, dy: 0, tap: [x, y, k]}; cv.setPointerCapture(e.pointerId); move(e); });
 const move = e => { if (!drag || !setup) return; const [x, y] = at(e), s = setup; s.touched = true; if (drag.size) { s.r = Math.max(8, Math.hypot(x - s.x, y - s.y)); $('cr').value = s.r; } else { s.x = x + drag.dx; s.y = y + drag.dy; } drawSetup(); };
 cv.addEventListener('pointermove', move); cv.addEventListener('pointercancel', () => { drag = null; });
 cv.addEventListener('pointerup', e => { // a tap on the middle of a plate fits the circle to its rim
   const d = drag; drag = null; if (!d?.tap || !setup) return; const [x, y] = at(e); if (Math.hypot(x - d.tap[0], y - d.tap[1]) > 3 * d.tap[2]) return;
-  const k = cv.width / wc.width, p = findPlate(grab(), {x: x / k, y: y / k}, true); if (p) { Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k}); $('cr').value = setup.r; drawSetup(); }
+  const k = cv.width / wc.width, p = findPlate(grab(), {x: x / k, y: y / k}, true); if (p) { Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k}); $('cr').value = setup.r; drawSetup(); } setTimeout(fromTap, 30);
 });
+function tapLifter(x, y) {
+  if (!scan) return say('Press Find the plate again first.', true); picked.person = {t: tOf('t0'), x, y}; const b = found?.bar && findLift(scan.frames, scan.bars, picked.person);
+  if (b?.lifter) { found = {...b, bar: found.bar, lift: b.lift}; drawSetup(); say('That’s the lifter now. Press Analyze.'); } else say('No body was found there. Try another moment with the Start slider.', true);
+}
 
 // ---------- tracking ----------
 let stopRun = false, runDone = Promise.resolve(); $('cancel').onclick = () => { stopRun = true; };
@@ -299,8 +355,14 @@ $('run').onclick = () => {
   runDone = track();
 };
 let lastSetup = null;
-// The lifter's hands are on the bar. Anyone whose aren't is a spotter, a judge or the crowd.
-const holding = (lm, bar, r) => !bar || Math.min(...[15, 16].map(k => Math.hypot(lm[k].x - bar.x, lm[k].y - bar.y))) < 3 * r;
+// The part of the frame the lifter and bar use during the set. Cropping to it keeps most other people out of the picture
+// and gives the body model more pixels to work with.
+function region(a, b, s) {
+  const k = found?.lifter?.filter(q => q.t > a - .5 && q.t < b + .5); if (!k || k.length < 4) return {x: 0, y: 0, w: cv.width, h: cv.height};
+  const c = k.map(q => cropFor(q.lm, cv.width, cv.height)), x = Math.min(...c.map(q => q.x), s.x), y = Math.min(...c.map(q => q.y)); return {x, y, w: Math.max(...c.map(q => q.x + q.w), s.x) - x, h: Math.max(...c.map(q => q.y + q.h), s.y) - y};
+}
+// Body points are measured on every other frame; the ones between are filled in.
+function fillBodies(F) { let a = -1; F.forEach((f, i) => { if (!f.lm) return; if (a >= 0 && i - a > 1 && f.vt - F[a].vt < .2) for (let j = a + 1; j < i; j++) { const u = (F[j].vt - F[a].vt) / (f.vt - F[a].vt); F[j].lm = F[a].lm.map((p, n) => ({x: p.x + (f.lm[n].x - p.x) * u, y: p.y + (f.lm[n].y - p.y) * u, v: Math.min(p.v, f.lm[n].v)})); } a = i; }); }
 async function track() {
   clearTimeout(tmr); guessNo++; const s = lastSetup = {...setup}, a = tOf('t0'), b = tOf('t1'), k = cv.width / wc.width; stopRun = false; busy = true; setup = null; res = null; mode('busy'); $('prog').value = 0;
   const job = {W: cv.width, H: cv.height, plateR: s.r, frames: [], start: a, end: b}, back = () => { raw = null; busy = false; setup = s; mode('setup'); };
@@ -308,27 +370,31 @@ async function track() {
   try {
     say('Loading the body model…'); 
     try { await getModel(f => { $('prog').value = f; say(`Loading the body model, ${Math.round(f * 100)}%`); }); } catch (e) { console.warn(e); bodyOk = false; if (S.src === 'hands') throw Error('The body model didn’t load, and following the hands needs it. Check the connection, or follow the circled plate.'); }
-    raw = job; await seek(a); let tr = null, cam = S.steady ? new CameraTracker() : null, last = -1, prev = null, hip = null; const N = Math.max(1, Math.floor((b - a) * S.fps)), w0 = performance.now();
-    for (let i = 0; i <= N; i++) {
-      if (stopRun) { back(); await atStart(); say('Stopped.'); return; }
-      const want = a + (i + .5) / S.fps; if (want > b + 1 / S.fps) break;
-      let t = await seek(want); const gr = grab();
-      if (t == null) { let d = 0; if (prev) for (let q = 0; q < gr.d.length; q += 37) d += Math.abs(gr.d[q] - prev.d[q]); if (prev && d === 0) continue; t = want; }
-      if (t <= last + 1e-4) continue;
+    const lifter = found?.lifter, R = region(a, b, s), rc = document.createElement('canvas'), rs = Math.min(1, 720 / Math.max(R.w, R.h)), rg = rc.getContext('2d'); rc.width = Math.round(R.w * rs); rc.height = Math.round(R.h * rs);
+    let people = found?.others.length ? 3 : 1, lostFor = 0; if (bodyOk) await landmarker.setOptions({runningMode: 'VIDEO', numPoses: people});
+    raw = job; await seek(a); let tr = null, cam = S.steady ? new CameraTracker() : null, last = -1, body = null; const N = Math.max(1, Math.floor((b - a) * S.fps)), w0 = performance.now();
+    let i = -1;
+    for await (const shot of framesOf(a, b, S.fps)) {
+      i++; if (stopRun) { back(); await atStart(); say('Stopped.'); return; }
+      const t = shot.t; if (t <= last + 1e-4) continue; shot.draw(wg, wc.width, wc.height); const gr = Gray.from(wg.getImageData(0, 0, wc.width, wc.height));
       const steps = last < 0 ? 1 : Math.min(4, (t - last) * S.fps);
-      last = t; prev = gr; const f = {vt: t, bar: null, lm: null};
+      last = t; const f = {vt: t, bar: null, lm: null};
       if (!tr) tr = new PlateTracker(gr, s.x / k, s.y / k, s.r / k);
       if (S.src === 'plate') { const p = tr.step(gr, steps); f.bar = {x: p.x * k, y: p.y * k, c: p.c}; }
       if (cam) { const q = f.bar || {x: s.x, y: s.y}, c = cam.step(gr, {x: q.x / k, y: q.y / k, r: s.r / k}); f.cam = {x: c.x * k, y: c.y * k}; }
-      if (bodyOk) { f.lm = bodyPoints(wc, {bar: f.bar || {x: s.x, y: s.y}, hip}); if (f.lm && !holding(f.lm, f.bar, s.r)) f.lm = null; if (f.lm) hip = f.lm[34]; }
+      if (bodyOk && (i % Math.max(1, Math.round(S.fps / 15)) === 0 || S.src === 'hands')) {
+        rg.setTransform(rs, 0, 0, rs, -R.x * rs, -R.y * rs); shot.draw(rg, cv.width, cv.height); const all = bodies(rc, R);
+        f.lm = pickLifter(all, {L: found?.L, prev: body && t - body.t < .4 ? body.lm : null, plan: lifter && expect(lifter, t), bar: f.bar?.c ? f.bar : null, r: s.r});
+        if (f.lm) { body = {t, lm: f.lm}; lostFor = 0; } else if (++lostFor === 6 && people < 3) { people = 3; await landmarker.setOptions({numPoses: 3}); }
+      }
       if (S.src === 'hands' && f.lm) { const q = [15, 16].map(j => f.lm[j]).filter(p => p.v > .3); if (q.length) f.bar = {x: q.reduce((z, p) => z + p.x, 0) / q.length, y: q.reduce((z, p) => z + p.y, 0) / q.length, c: 1}; }
       job.frames.push(f);
-      if (i % 3 === 0) { vt = t; g.drawImage(vid, 0, 0, cv.width, cv.height); overlay(t); if (f.bar) { g.strokeStyle = f.bar.c ? '#ffd23e' : '#ff5f69'; g.lineWidth = 3; g.beginPath(); g.arc(f.bar.x, f.bar.y, s.r, 0, 7); g.stroke(); }
+      if (i % 3 === 0) { vt = t; shot.draw(g, cv.width, cv.height); overlay(t); if (f.bar) { g.strokeStyle = f.bar.c ? '#ffd23e' : '#ff5f69'; g.lineWidth = 3; g.beginPath(); g.arc(f.bar.x, f.bar.y, s.r, 0, 7); g.stroke(); }
         $('prog').value = i / N; const left = (performance.now() - w0) / (i + 1) * (N - i) / 1000; say(i < 15 ? 'Tracking the bar and body…' : `Tracking the bar and body, about ${left < 60 ? Math.ceil(left) + ' s' : Math.ceil(left / 60) + ' min'} left. Keep this tab open.`); await new Promise(r => setTimeout(r)); }
     }
-    busy = false; rep = 0; pair = null; saved = false; recompute();
+    await seek(last); fillBodies(job.frames); busy = false; rep = 0; pair = null; saved = false; recompute();
     if (res.error) { const m = res.error; back(); await atStart(); say(m, true); return; }
-    mode('results'); say(bodyOk ? 'Done. Press Play, or save the video with everything on it.' : 'Done, but the body model didn’t load, so there is no body position analysis.', !bodyOk);
+    mode('results'); say(bodyOk ? `Done: ${NAME[S.lift].toLowerCase()}, ${plural(res.reps.length, 'rep')} at ${S.load} ${S.unit}. Change the weight below if that isn’t right.` : 'Done, but the body model didn’t load, so there is no body position analysis.', !bodyOk);
     await pick(0, false);
   } catch (e) { console.error(e); back(); await atStart(); say(e.message || 'Tracking stopped with an error.', true); }
 }
@@ -336,7 +402,7 @@ async function track() {
 // ---------- results ----------
 const tip = $('tip'); const showTip = (e, t) => { tip.textContent = t; tip.hidden = false; const w = tip.offsetWidth, h = tip.offsetHeight; tip.style.left = Math.min(innerWidth - w - 8, Math.max(8, e.clientX + 14)) + 'px'; tip.style.top = Math.max(8, e.clientY - h - 12) + 'px'; }; const hideTip = () => { tip.hidden = true; };
 const inKg = v => S.unit === 'kg' ? v : v * KG, round = v => { const q = S.unit === 'kg' ? 2.5 : 5; return Math.round(v / q) * q; }, wt = v => round(v) + ' ' + S.unit;
-const opts = () => { const c = calibrate(sets, S.lift); return {lift: S.lift, load: S.load, slow: S.slow, plateM: S.plateMm / 1000, v1: c?.v1, perRep: c?.perRep, rpe: parseFloat($('myRpe').value) || null, cal: c, paused: S.paused, count: S.count}; };
+const opts = () => { const c = calibrate(sets, S.lift); return {lift: S.lift, load: S.load, slow: S.slow, plateM: S.plateMm / 1000, v1: c?.v1, perRep: c?.perRep, rpe: parseFloat($('myRpe').value) || null, cal: c, one: (profile(sets, S.lift, c?.v1 ?? LIFTS[S.lift].v1)?.one ?? 0) / (S.unit === 'kg' ? 1 : KG), paused: S.paused, count: S.count}; };
 function recompute() {
   if (!raw || setup || busy) return; res = analyze(raw, opts());
   if (res.error) { say(res.error, true); $('results').hidden = pc.hidden = $('export').hidden = true; paint(); return; }
@@ -353,7 +419,7 @@ const easy = M => M.rough && !$('myRpe').value, plural = (n, w) => `${n} ${w}${n
 function render() {
   const R = res.reps, o = opts(), r = R[rep];
   for (const b of $('tabs').children) b.setAttribute('aria-selected', b.dataset.v === tab); for (const p of document.querySelectorAll('.pane')) p.hidden = p.dataset.p !== tab;
-  const w = [...res.warn]; if (!res.pose) w.push('The lifter’s body wasn’t found, so only the bar is measured. If other people are in the shot, tick “Other people in the shot” under Camera, plates and tracking, then analyze again.');
+  const w = [...res.warn]; if (!res.pose) w.push('The lifter’s body wasn’t found, so only the bar is measured. Press Fix the tracking, choose Lifter and tap them.');
   if (res.pose?.skew) w.push(`At this scale the lifter would be about ${fmt(res.pose.height, 1)} m tall. Either the circle or plate diameter is off, which would make every speed wrong, or the phone is very close to the plate. Bar-to-foot distance is left out.`);
   $('warn').className = w.length ? 'warn' : ''; $('warn').replaceChildren(...w.map(t => el('p', {text: t})));
   ({score: scoreTab, reps: repsTab, compare: compareTab, maxes: maxTab, log: () => logView(o)})[tab](R, r, o);
@@ -385,7 +451,7 @@ async function stills() {
 function repsTab(R) {
   const P = res.pose?.view === 'front' ? null : res.pose, J = S.lift === 'bench' ? 'elbow' : 'knee', Jn = J[0].toUpperCase() + J.slice(1), low = R[0], last = R.at(-1), drop = Math.round((1 - last.mcv / low.mcv) * 100), sec = v => v == null ? '–' : fmt(v, 1) + ' s';
   $('slow-head').textContent = R.length < 2 ? `${fmt(last.mcv)} m/s on the way up` : drop >= 5 ? `You slowed down ${drop}% by the last rep` : drop <= -5 ? `You sped up ${-drop}% by the last rep` : 'Your speed held steady';
-  const cols = [['Speed', q => fmt(q.mcv) + ' m/s'], ['Peak', q => fmt(q.pcv) + ' m/s'], ['RPE', q => q.rpe <= 5 ? '≤5' : q.rpe], ...(S.lift === 'deadlift' ? [] : [['Down', q => sec(q.tDown)]]), ...(S.paused ? [['Pause', q => sec(heldFor(q, S.lift))]] : []), ['Up', q => sec(q.tUp)], ['Travel', q => Math.round(q.rom * 100) + ' cm'], ...(P ? [[Jn, q => Math.round(P[J][S.lift === 'deadlift' ? q.s : q.iLow]) + '°'], ...(S.lift === 'bench' ? [] : [['Back lean', q => Math.round(P.lean[S.lift === 'deadlift' ? q.s : q.iLow]) + '°']])] : [])];
+  const cols = [['Speed', q => fmt(q.mcv) + ' m/s'], ['Peak', q => fmt(q.pcv) + ' m/s'], ['Reps left', q => q.rir > 5 ? '5+' : Math.round(q.rir)], ...(S.lift === 'deadlift' ? [] : [['Down', q => sec(q.tDown)]]), ...(S.paused ? [['Pause', q => sec(heldFor(q, S.lift))]] : []), ['Up', q => sec(q.tUp)], ['Travel', q => Math.round(q.rom * 100) + ' cm'], ...(P ? [[Jn, q => Math.round(P[J][S.lift === 'deadlift' ? q.s : q.iLow]) + '°'], ...(S.lift === 'bench' ? [] : [['Back lean', q => Math.round(P.lean[S.lift === 'deadlift' ? q.s : q.iLow]) + '°']])] : [])];
   $('reps').replaceChildren(el('thead', {}, el('tr', {}, ...['Rep', ...cols.map(c => c[0])].map(h => el('th', {text: h})))), el('tbody', {}, ...R.map((q, i) => el('tr', {'aria-selected': i === rep}, el('td', {}, el('button', {text: '▶ ' + q.n, 'aria-label': 'Replay rep ' + q.n, onclick: () => { pick(i); cv.scrollIntoView({block: 'nearest'}); }})), ...cols.map(c => el('td', {text: c[1](q)}))))));
   speedChart(); pathChart(); $('angHead').textContent = Jn + ' angle'; $('angNone').textContent = P ? '' : 'Film from the side to measure joint angles.'; $('angles').style.display = P ? '' : 'none';
   if (P) timeChart('angles', [{name: J, v: P[J], c: 'var(--up)'}], {min: 30, max: 190, deg: true, dots: R.map(q => S.lift === 'deadlift' ? q.s : q.iLow)});
@@ -402,9 +468,11 @@ function compareTab(R) {
 }
 function maxTab(R, r, o) {
   const M = res.maxes, last = res.last, rpe = o.rpe ?? last.rpe, rir = Math.max(0, 10 - rpe), low = rpe <= 5, fig = (k, v, u, s) => el('div', {}, el('div', {text: k}), el('div', {class: 'big'}, v, el('small', {text: u ? ' ' + u : ''})), el('div', {class: 's', text: s}));
-  $('effort').textContent = `${S.load} ${S.unit} for ${R.length}, ` + (low ? 'five or more left' : rir < .5 ? 'nothing left' : `about ${rir} left`);
-  $('nums').replaceChildren(fig('Estimated 1RM', String(round(M.one)), S.unit, easy(M) ? `likely ${round(M.low)} or more` : `likely ${round(M.low)} to ${round(M.high)}`), fig(o.rpe ? 'Your RPE' : 'Estimated RPE', low ? '≤5' : String(rpe), '', o.rpe ? `speed suggests ${last.rpe <= 5 ? '5 or less' : last.rpe}` : o.cal ? `from your ${o.cal.n} logged sets` : 'give or take 1'));
-  if (M.rough && !o.rpe) $('nums').append(el('p', {class: 'note', style: 'grid-column:1/-1', text: 'This set was well short of failure, so these are rough. A set at RPE 7 or harder gives a better estimate.'}));
+  const lo = Math.max(0, Math.round(last.rir - last.sd)), hi = Math.round(last.rir + last.sd), left = o.rpe ? rir : Math.round(last.rir), v1 = o.v1 ?? LIFTS[S.lift].v1;
+  $('effort').textContent = `${S.load} ${S.unit} for ${R.length}, ` + (left > 5 ? 'more than five left' : left < .5 ? 'nothing left' : `about ${left} left`);
+  $('nums').replaceChildren(fig('Estimated 1RM', String(round(M.one)), S.unit, easy(M) ? `likely ${round(M.low)} or more` : `likely ${round(M.low)} to ${round(M.high)}`), fig('Reps in reserve', left > 5 ? '5+' : String(left), '', o.rpe ? `speed suggests ${Math.round(last.rir)}` : `likely ${lo} to ${hi}, RPE ${low ? '5 or less' : rpe}`));
+  $('why').replaceChildren(el('p', {class: 'note', text: `Your last rep moved at ${fmt(last.mcv)} m/s. ${o.cal ? 'From your logged sets, your' : 'A powerlifter’s'} true max usually moves at about ${fmt(v1)} m/s. Each clue below is weighed by how well it tends to predict.`}), ...last.clues.map(c => el('p', {}, el('strong', {text: c.rir > 5 ? '5+ left' : `${Math.round(c.rir)} left`}), ` from ${c.name}`)));
+  if (M.rough && !o.rpe) $('nums').append(el('p', {class: 'note', style: 'grid-column:1/-1', text: 'This set was well short of failure, so these are rough. A set taken to three reps in reserve or fewer gives a better estimate.'}));
   maxRows(M);
 }
 const win = () => { const R = res.reps; return [Math.max(0, Math.min(...R.map(q => q.d0 ?? q.s)) - Math.round(res.fs * .6)), Math.min(res.n - 1, R.at(-1).e + Math.round(res.fs * .6))]; };
@@ -473,7 +541,7 @@ function logView(o) {
   const b = $('save'), v1 = o.v1 ?? LIFTS[S.lift].v1, p = profile(sets, S.lift, v1), mine = sets.filter(s => s.lift === S.lift), w = kg => (Math.round((S.unit === 'kg' ? kg : kg / KG) * 2) / 2) + ' ' + S.unit;
   b.disabled = isSample || saved; b.textContent = saved ? 'Saved' : 'Save this set';
   const cals = mine.filter(s => s.myRpe >= 6).length;
-  $('logNote').textContent = isSample && !sets.length ? 'Sets from your own videos are saved here. With your own RPE on four or more, the estimates switch to your personal speeds.' : o.cal ? `RPE now uses your own speeds: ${fmt(o.cal.v1)} m/s at a max, ${fmt(o.cal.perRep, 3)} m/s more per rep left.` : `Set “Your RPE” before saving. ${cals} of the 4 ${LIFTS[S.lift].name.toLowerCase()} sets needed for personal estimates${cals >= 4 ? ', but they need a wider spread of RPEs' : ''}.`;
+  $('logNote').textContent = isSample && !sets.length ? 'Sets from your own videos are saved here. Each one you save with your own reps left teaches the estimates your speeds.' : o.cal ? `Learned from ${plural(cals, 'set')}: about ${fmt(o.cal.v1)} m/s at your max and ${fmt(o.cal.perRep, 3)} m/s more for each rep left. Hard sets teach it most.` : 'On the Maxes tab, say how many more reps you had before saving. The estimates learn your speeds from that.';
   $('profile').replaceChildren(p ? el('p', {style: 'margin-bottom:14px', text: `Load and speed across ${p.n} ${LIFTS[S.lift].name.toLowerCase()} sets point to a 1RM of ${w(p.one)}.`}) : '');
   $('log').replaceChildren(...(mine.length ? [el('thead', {}, el('tr', {}, ...['Date', 'Set', 'Last rep', 'RPE', '1RM', ''].map(t => el('th', {text: t})))), el('tbody', {}, ...mine.slice(0, 40).map(s => el('tr', {}, ...[new Date(s.at).toLocaleDateString(undefined, {day: 'numeric', month: 'short'}), `${w(s.kg)} × ${s.reps}`, fmt(s.lastV) + ' m/s', s.myRpe ? s.myRpe + ' (yours)' : s.rpe, w(s.oneKg)].map(t => el('td', {text: t})), el('td', {}, el('button', {text: 'Remove', onclick: () => remove(s)})))))] : []));
 }

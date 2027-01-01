@@ -14,6 +14,31 @@ export function pctOfMax(repsToFail) {
   const x = Math.min(PCT.length - 1, Math.max(0, repsToFail - 1)), i = Math.floor(x);
   return (PCT[i] + (PCT[Math.min(i + 1, PCT.length - 1)] - PCT[i]) * (x - i)) / 100;
 }
+const repsAt = pct => { let i = 0; while (i < PCT.length - 1 && PCT[i + 1] > pct) i++; return i >= PCT.length - 1 ? PCT.length : 1 + i + Math.max(0, (PCT[i] - pct) / (PCT[i] - PCT[i + 1])); };
+// Speed of a fresh rep at 40, 50 ... 100% of 1RM. Squat: PMC12127943, free weight, 39 trained men. Deadlift: PMC7429441,
+// 50 men. Bench: PMC12274453, free weight, 30 untrained men, mean propulsive speed.
+const FRESH = {squat: [.98, .88, .78, .68, .59, .49, .28], deadlift: [1.02, .91, .80, .68, .57, .45, .33], bench: [1.09, .94, .79, .64, .49, .34, .19]};
+// Powerlifters grind slower at a true max than those groups did, so the curve bends from 70% up to end at v1.
+export function pctFromSpeed(v, lift, v1 = LIFTS[lift].v1) {
+  const c = FRESH[lift].map((q, i) => q + (v1 - FRESH[lift][6]) * Math.max(0, i - 3) / 3); if (v <= c[6]) return 100; if (v >= c[0]) return 40;
+  let i = 0; while (c[i + 1] > v) i++; return 40 + 10 * (i + (c[i] - v) / (c[i] - c[i + 1]));
+}
+/* Reps left after the last of these reps, from their speeds. Each clue gets a say in proportion to how well it predicts:
+   the last rep's speed, how fast the set is slowing, the %1RM the freshest rep's speed points to, and the lifter's log.
+   k: {v1, perRep, n: logged sets behind them, one: 1RM from the log, load}. The spreads are this app's judgement,
+   set from the errors those studies report. */
+export function effort(speeds, lift, k = {}) {
+  const L = LIFTS[lift], v1 = k.v1 ?? L.v1, per = k.perRep ?? L.perRep, n = speeds.length, know = Math.min(1, (k.n || 0) / 6), clues = [], add = (name, rir, sd) => clues.push({name, rir: Math.min(12, Math.max(0, rir)), sd});
+  const a = (speeds[n - 1] - v1) / per; add('speed of the last rep', a, (1.5 - .6 * know) + .15 * Math.max(0, a));
+  const top = speeds.indexOf(Math.max(...speeds.slice(0, 2))), run = speeds.slice(top);
+  if (run.length >= 3) { // speed falls faster near failure, so a steeper recent slope wins
+    const f = fit(run.map((_, i) => i), run), end = f.a + f.b * (run.length - 1), m = run.length, b = Math.max(-f.b, (run[m - 3] - run[m - 1]) / 2); if (-f.b * (m - 1) > .05 * run[0]) { const r = (end - v1) / b; add('how fast you slowed down', r, Math.max(1.3, .45 * r)); } }
+  const pct = pctFromSpeed(speeds[top], lift, v1), total = repsAt(pct); add('speed of your first reps', total - n, (lift === 'deadlift' ? 2.8 : 2.3) + Math.max(0, total - 8) * .3);
+  if (k.one > 0 && k.load > 0) add('your logged sets', repsAt(100 * k.load / k.one) - n, 1.3);
+  const w = clues.map(c => 1 / c.sd ** 2), W = w.reduce((s, q) => s + q, 0), rir = clues.reduce((s, c, i) => s + c.rir * w[i], 0) / W;
+  const split = clues.reduce((s, c, i) => s + w[i] * (c.rir - rir) ** 2, 0) / W; // clues share the same camera, so never claim better than one rep
+  return {rir, sd: Math.sqrt(Math.max(1 - .3 * know, 1 / W + split / clues.length)), clues, pct};
+}
 export const mean = a => a.reduce((s, v) => s + v, 0) / a.length;
 export const median = a => { const b = [...a].sort((p, q) => p - q), n = b.length; return n ? (b[(n - 1) >> 1] + b[n >> 1]) / 2 : NaN; };
 const quant = (a, q) => { const b = [...a].sort((p, r) => p - r); return b[Math.round((b.length - 1) * q)]; };
@@ -51,7 +76,7 @@ const angle = (a, b, c) => { // at b, degrees
   return Math.acos(Math.max(-1, Math.min(1, (u[0] * w[0] + u[1] * w[1]) / (Math.hypot(...u) * Math.hypot(...w) || 1)))) * 180 / Math.PI;
 };
 
-function turningPoints(y, thr) {
+export function turningPoints(y, thr) {
   const pts = []; let lo = 0, hi = 0, dir = 0;
   for (let i = 1; i < y.length; i++) {
     if (y[i] > y[hi]) hi = i;
@@ -82,6 +107,7 @@ export function analyze(raw, o) {
   const T = i => t0 + i / fs;
   const lost = 1 - ok.length / raw.frames.length;
   if (lost > 0.08) warn.push(`The bar was lost in ${Math.round(lost * 100)}% of frames, and those gaps are filled in with straight lines.`);
+  if (median(ok.map(f => f.bar.c)) < .74) warn.push('The plate was hard to follow in this clip, so treat the speeds, reps left and 1RM as rough. A side view with the near plate fully in the shot works best.');
   if (fs < 24) warn.push('The video has few frames per second, so peak speeds read low.');
 
   const sway = Math.max(...ok.map(f => Math.hypot(cx(f), cy(f))));
@@ -158,19 +184,19 @@ export function analyze(raw, o) {
   const v1 = o.v1 ?? L.v1, perRep = o.perRep ?? L.perRep;
   good.forEach(r => {
     r.loss = 1 - r.mcv / best;
-    r.rir = Math.max(0, (r.mcv - v1) / perRep);
+    Object.assign(r, effort(good.slice(0, r.n).map(q => q.mcv), o.lift, {v1, perRep, n: o.cal?.n, one: o.one, load: o.load}));
     r.rpe = Math.max(5, Math.round((10 - r.rir) * 2) / 2);
     r.pauseKind = pauseKind(r.pause);
   });
   const last = good.at(-1);
-  return {t0, fs, n, x, y, v, T, pose, reps: good, best, last, warn, scale, maxes: maxes(o.load, good.length, last.rir, o.rpe)};
+  return {t0, fs, n, x, y, v, T, pose, reps: good, best, last, warn, scale, maxes: maxes(o.load, good.length, last.rir, o.rpe, last.sd)};
 }
 export function pauseKind(p) { return p == null ? null : p < 0.3 ? 'Touch and go' : p < 0.6 ? 'Brief stop' : p < 2 ? 'Paused' : 'Long pause'; }
 
 // rpeOverride: the lifter's own call, which beats the speed estimate.
-export function maxes(load, reps, rir, rpeOverride) {
-  const r = rpeOverride ? 10 - rpeOverride : Math.min(5, rir), at = q => load / pctOfMax(reps + Math.max(0, q));
-  const spread = rpeOverride ? 0.5 : 1;
+export function maxes(load, reps, rir, rpeOverride, sd = 1) {
+  const r = rpeOverride ? 10 - rpeOverride : Math.min(7, rir), at = q => load / pctOfMax(reps + Math.max(0, q));
+  const spread = rpeOverride ? 0.5 : sd;
   const one = at(r), low = at(r - spread), high = at(r + spread);
   return {one, low, high, rough: !rpeOverride && rir > 4.5, far: reps + r > 10,
     table: [1, 2, 3, 4, 5].map(k => ({reps: k, max: one * pctOfMax(k), low: low * pctOfMax(k), high: high * pctOfMax(k)}))};
@@ -192,13 +218,15 @@ function poseSeries(raw, o, scale, t0, n, fs) {
     if (!a) return null;
     p[k] = {x: lowpass(a, fs, 4), y: lowpass(b, fs, 4), conf: mean(fr.map(f => f.lm[J[k] + side].v))};
   }
+  // Was the body really seen near this moment, or is it only filled in between two sightings?
+  const seen = new Uint8Array(n); for (const f of fr) { const c = Math.round((f.vt / slow - t0) * fs), w = Math.ceil(.15 * fs); for (let i = Math.max(0, c - w); i <= Math.min(n - 1, c + w); i++) seen[i] = 1; }
   const at = (k, i) => [p[k].x[i], p[k].y[i]], ang = (a, b, c) => Float64Array.from({length: n}, (_, i) => angle(at(a, i), at(b, i), at(c, i)));
   const face = o.lift === 'bench' ? Math.sign(median(fr.map(f => f.lm[33].x - f.lm[34].x))) || 1
     : Math.sign(median(fr.map(f => f.lm[31 + side].x - f.lm[29 + side].x))) || 1;
   const tall = fr.map(f => Math.max(f.lm[29].y, f.lm[30].y) - f.lm[0].y).sort((a, b) => a - b), height = tall[Math.floor(tall.length * .95)] * scale * 1.08;
   // Body and plate at different distances from the camera: bar-to-foot distances mean nothing.
   const skew = o.lift !== 'bench' && (height < 1.4 || height > 2.2);
-  return {p, at, height, skew, side: side ? 'right' : 'left', view, face,
+  return {p, at, seen, height, skew, side: side ? 'right' : 'left', view, face,
     knee: ang('hip', 'knee', 'ankle'), hip: ang('shoulder', 'hip', 'knee'), elbow: ang('shoulder', 'elbow', 'wrist'),
     lean: Float64Array.from({length: n}, (_, i) => Math.atan2(Math.abs(p.shoulder.x[i] - p.hip.x[i]), p.shoulder.y[i] - p.hip.y[i]) * 180 / Math.PI)};
 }
@@ -233,10 +261,11 @@ function poseAtRep(P, r, o, y, x) {
 export const heldFor = (r, lift) => lift === 'deadlift' ? Math.max(0, ...r.holds.map(h => h.dur)) : r.pause ?? 0;
 const tenth = t => Math.round(t * 10) / 10; // grade the number people see
 const grade = (v, good, close) => v >= good ? 'good' : v >= close ? 'close' : 'fix';
+const bodySeen = (res, r) => { let k = 0; const a = r.d0 ?? r.s; for (let i = a; i <= r.e; i++) k += res.pose.seen[i]; return k >= .7 * (r.e - a + 1); };
 /* Checks for one rep: {name, value, state: good|close|fix|info, i: the moment it is settled, tip, note}.
    Body checks need a side view. 'info' is shown but never scored. o.paused and o.count add the pause check. */
 export function checks(res, r, o) {
-  const q = r.pose, P = res.pose, body = q && P.view !== 'front', out = [], {x, y, v, fs} = res;
+  const q = r.pose, P = res.pose, body = q && P.view !== 'front' && bodySeen(res, r), out = [], {x, y, v, fs} = res;
   const cm = m => Math.abs(m * 100).toFixed(0) + ' cm', deg = a => a.toFixed(0) + '°', sec = t => t.toFixed(1) + ' s';
   const add = (name, value, state, i, tip, note) => out.push({name, value, state, i, tip, note});
   const d0 = r.d0 ?? r.s, span = (a, b, f) => { let p = Infinity, m = -Infinity; for (let i = a; i <= b; i++) { p = Math.min(p, f(i)); m = Math.max(m, f(i)); } return m - p; };
@@ -347,9 +376,11 @@ function fit(xs, ys) {
 // Lifter's own speed-to-RPE line, from sets where they logged an RPE themselves.
 export function calibrate(sets, lift) {
   const s = sets.filter(q => q.lift === lift && q.myRpe >= 6 && q.lastV > 0);
-  if (s.length < 4 || new Set(s.map(q => q.myRpe)).size < 2) return null;
-  const f = fit(s.map(q => 10 - q.myRpe), s.map(q => q.lastV));
-  return f.b > 0.015 && f.b < 0.25 && f.a > 0.03 && f.a < 0.5 ? {v1: f.a, perRep: f.b, n: s.length} : null;
+  if (!s.length) return null;
+  // Starts from the published figures and moves toward the lifter's own as sets come in.
+  const L = LIFTS[lift], e = 1 / .05 ** 2; let A = 1 / .05 ** 2, B = 0, D = 1 / .03 ** 2, p = A * L.v1, q = D * L.perRep;
+  for (const z of s) { const x = 10 - z.myRpe; A += e; B += e * x; D += e * x * x; p += e * z.lastV; q += e * x * z.lastV; }
+  const det = A * D - B * B; return {v1: Math.min(.5, Math.max(.05, (D * p - B * q) / det)), perRep: Math.min(.2, Math.max(.03, (A * q - B * p) / det)), n: s.length};
 }
 // Load-velocity profile: fastest rep of each set against load, extended to the 1RM speed.
 export function profile(sets, lift, v1) {

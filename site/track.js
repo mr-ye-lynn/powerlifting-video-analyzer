@@ -1,7 +1,7 @@
 // Plate finder and tracker, on greyscale frames.
 export class Gray {
-  constructor(w, h) { this.w = w; this.h = h; this.d = new Float32Array(w * h); }
-  static from(img) { const g = new Gray(img.width, img.height), s = img.data; for (let i = 0, j = 0; i < g.d.length; i++, j += 4) g.d[i] = s[j] * 0.3 + s[j + 1] * 0.59 + s[j + 2] * 0.11; return g; }
+  constructor(w, h, Type = Float32Array) { this.w = w; this.h = h; this.d = new Type(w * h); }
+  static from(img, Type) { const g = new Gray(img.width, img.height, Type), s = img.data; for (let i = 0, j = 0; i < g.d.length; i++, j += 4) g.d[i] = s[j] * 0.3 + s[j + 1] * 0.59 + s[j + 2] * 0.11; return g; }
   at(x, y) {
     x = Math.min(this.w - 1.001, Math.max(0, x)); y = Math.min(this.h - 1.001, Math.max(0, y));
     const i = x | 0, j = y | 0, u = x - i, v = y - j, k = j * this.w + i, d = this.d;
@@ -30,11 +30,13 @@ export class PlateTracker {
     for (let w = 0; w < WEDGE; w++) { let p = 0, u = 0; for (let k = w * PER, j = k + PER; k < j; k++) { p += a[k] * this.t0[k]; u += a[k] * this.t1[k]; } z[w] = .35 * p + .65 * u; }
     z.sort(); let s = 0; for (let w = WEDGE - KEEP; w < WEDGE; w++) s += z[w]; return s / KEEP;
   }
-  step(g, frames = 1) {
+  // reach: for quick scans with long gaps between frames, how many radii up or down to look
+  step(g, frames = 1, reach = 0) {
     const px = this.x + this.vx * frames, py = this.y + this.vy * frames, pq = this.q + this.vq * frames, r = this.r;
-    const R = Math.min(r * (.5 + .2 * this.miss), r * 2), st = Math.max(1, r / 9); let best = -2, b = [px, py, pq];
-    for (let dy = -R; dy <= R; dy += st) for (let dx = -R * .6; dx <= R * .6; dx += st) for (const dq of [-.1, 0, .1]) {
-      const s = this.score(g, px + dx, py + dy, pq + dq) - .05 * (dx * dx + dy * dy) / (r * r); if (s > best) { best = s; b = [px + dx, py + dy, pq + dq]; }
+    if (reach && !this.miss && this.score(g, this.x, this.y, this.q) > .93) return {x: this.x, y: this.y, c: .95}; // has not moved
+    const R = reach ? r * reach : Math.min(r * (.5 + .2 * this.miss), r * 2), st = Math.max(1, r / (reach ? 5 : 9)), Q = reach ? .45 : .6; let best = -2, b = [px, py, pq];
+    for (let dy = -R; dy <= R; dy += st) for (let dx = -R * Q; dx <= R * Q; dx += st) for (const dq of [-.1, 0, .1]) {
+      const s = this.score(g, px + dx, py + dy, pq + dq) - (reach ? .012 : .05) * (dx * dx + dy * dy) / (r * r); if (s > best) { best = s; b = [px + dx, py + dy, pq + dq]; }
     }
     let c = this.score(g, ...b);
     for (let h = st / 2; h >= .12; h /= 2) for (let n = 0; n < 4; n++) { // downhill in x, y and spin
@@ -49,9 +51,31 @@ export class PlateTracker {
     return {x, y, c};
   }
 }
+/* Everything plate-like in a quick scan, followed through it. shots: [{t, g}], about a fifth of a second apart.
+   Returns [{r, path: [{t, x, y, c}]}]; c is how well the pattern still matches, 0 when lost. */
+export function follow(shots, k, c) {
+  const n = shots.length, path = Array(n); path[k] = {t: shots[k].t, x: c.x, y: c.y, c: 1}; if (n < 2) return {r: c.r, sc: c.sc ?? .4, path};
+  const reach = Math.min(3, 1.4 * Math.max(1, (shots[1].t - shots[0].t) / .22));
+  for (const d of [1, -1]) { const T = new PlateTracker(shots[k].g, c.x, c.y, c.r); for (let i = k + d; i >= 0 && i < n; i += d) { T.vx = T.vy = T.vq = 0; const q = T.miss > 8 ? {x: T.x, y: T.y, c: 0} : T.step(shots[i].g, 1, reach); path[i] = {t: shots[i].t, x: q.x, y: q.y, c: q.c}; } }
+  return {r: c.r, sc: c.sc ?? .4, path};
+}
+export async function followCircles(shots, rest = async () => {}) {
+  const out = [], n = shots.length;
+  for (let s = 0; s < 7; s++) {
+    const k = Math.min(n - 1, Math.round((s + .5) / 7 * n));
+    for (const c of findPlates(shots[k].g, 7)) {
+      if (out.some(b => { const p = b.path[k]; return p.c && Math.hypot(p.x - c.x, p.y - c.y) < .5 * c.r && Math.abs(Math.log(b.r / c.r)) < .35; })) continue;
+      out.push(follow(shots, k, c)); await rest(s / 7);
+    }
+  }
+  return out;
+}
 // Circle search: every strong edge votes for centres along its gradient. near: optional {x,y} where the hands are.
 // tap: true means near is where the person touched, so stay close to it.
-export function findPlate(g, near, tap) {
+export const findPlate = (g, near, tap) => circles(g, near, tap)[0] || null;
+// Every separate plate-like circle, clearest first.
+export const findPlates = (g, n = 10) => { const out = []; for (const c of circles(g).sort((a, b) => b.sc - a.sc)) { if (c.sc < .2 || out.length >= n) break; if (!out.some(q => Math.hypot(q.x - c.x, q.y - c.y) < .6 * Math.max(q.r, c.r) && Math.abs(Math.log(q.r / c.r)) < .35)) out.push(c); } return out; };
+function circles(g, near, tap) {
   const f = Math.max(1, Math.max(g.w, g.h) / 360), w = Math.floor(g.w / f), h = Math.floor(g.h / f), s = new Float32Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { let a = 0; for (const [i, j] of [[.25, .25], [.75, .25], [.25, .75], [.75, .75]]) a += g.at((x + i) * f, (y + j) * f); s[y * w + x] = a / 4; }
   const E = [], mags = [];
@@ -76,7 +100,8 @@ export function findPlate(g, near, tap) {
     all.push({sc, x: (x + .5) * f, y: (y + .5) * f, r: r * f});
   }
   // Plates are full of rings (hub, lip, lettering): take the widest one that is nearly as clear.
-  const m = Math.max(...all.map(c => c.sc)); return all.filter(c => c.sc > m * (tap ? 0.95 : 1) - 1e-9 && (!tap || c.r > 0)).sort((a, b) => b.r - a.r)[0] || null;
+  if (!near && !tap) return all.sort((a, b) => b.sc - a.sc);
+  const m = Math.max(...all.map(c => c.sc)); return all.filter(c => c.sc > m * (tap ? 0.95 : 1) - 1e-9).sort((a, b) => b.r - a.r);
 }
 
 // How far the camera itself has turned since the first frame, from patches of background.
