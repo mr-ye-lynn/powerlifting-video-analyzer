@@ -12,7 +12,7 @@ Analyzes squat, bench press and deadlift videos in the browser, and keeps a hist
 - Bar speed, bar path, estimated reps in reserve and 1RM with a likely range, suggested 1 to 5 rep maxes, and the loaded bar drawn from the weight you enter
 - Pause timing when you tick "Paused?" and give a count. One count is one second
 - Measures round, angled and edge-on plates, both ends of the bar from in front or behind, or the hands when no plate can be seen
-- History: every analyzed set is saved by itself and reopens with its tracking. Notes, dates, filters, sets added by hand, CSV export, and the video too if you ask
+- History: every analyzed set is saved by itself and reopens with its tracking. Notes, dates, filters, sets added by hand, CSV export, deleting several lifts at once, and the video too if you ask
 - Progress: estimated 1RM over time, heaviest sets and sets per week
 - The estimates move toward your own speeds each time you say how many reps you had left
 

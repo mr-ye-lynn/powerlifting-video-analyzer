@@ -2,27 +2,32 @@
 import {$, el, sv, fmt, plural, nice, NAME, KG, showTip, hideTip} from './dom.js';
 import {calibrate, profile, firm, leftOf, bests, LIFTS} from './core.js';
 const ALL = ['squat', 'bench', 'deadlift'], DAY = 864e5, day = d => { d = new Date(d); return new Date(d.getFullYear(), d.getMonth(), d.getDate()); };
-let lift = 'all', order = 'new', shown = 30, range = 365, app;
+let lift = 'all', order = 'new', shown = 30, range = 365, app, picking = false; const picked = new Set(); // lifts ticked for deleting
 const w = kg => { const v = app.unit() === 'kg' ? kg : kg / KG; return `${Math.round(v * 2) / 2} ${app.unit()}`; }, one = kg => { const u = app.unit(), q = u === 'kg' ? 2.5 : 5; return Math.round((u === 'kg' ? kg : kg / KG) / q) * q; };
 const when = (s, o = {weekday: 'short', day: 'numeric', month: 'short'}) => new Date(s.at).toLocaleDateString(undefined, o);
 const press = (id, v) => { for (const b of $(id).children) b.setAttribute('aria-pressed', b.dataset.v === v); };
 export function start(a) {
   app = a; $('hLift').onclick = e => { const v = e.target.dataset.v; if (v) { lift = v; shown = 30; showHistory(); } }; $('hSort').onchange = e => { order = e.target.value; showHistory(); }; $('pRange').onclick = e => { const v = e.target.dataset.v; if (v) { range = +v; showProgress(); } };
   $('hCsv').onclick = () => app.saveCsv([['date', 'lift', 'weight_kg', 'reps', 'last_rep_m_s', 'fastest_rep_m_s', 'reps_left', 'reps_left_from', 'estimated_1rm_kg', 'score', 'note'], ...app.sets().map(s => [s.at, s.lift, s.kg, s.reps, s.lastV ?? '', s.bestV ?? '', leftOf(s) == null ? '' : +leftOf(s).toFixed(1), s.myRpe ? 'you' : s.lastV ? 'bar speed' : '', s.oneKg ?? '', s.score ?? '', '"' + String(s.note || '').replace(/^([=+\-@])/, "'$1").replace(/"/g, '""') + '"'])]);
+  const stop = () => { picking = false; picked.clear(); }; $('hPick').onclick = () => { picking = true; showHistory(); }; $('hStop').onclick = () => { stop(); showHistory(); $('hPick').focus(); };
+  $('hDel').onclick = () => { const gone = app.sets().filter(s => picked.has(s.id)); stop(); showHistory(); app.remove(gone); }; addEventListener('hashchange', () => { if (location.hash !== '#history') stop(); });
   for (const b of document.querySelectorAll('.addSet')) b.onclick = () => app.edit();
   new ResizeObserver(() => { if (!$('vProgress').hidden && $('vProgress').clientWidth !== lastW) showProgress(); }).observe($('vProgress'));
 }
 let lastW = 0;
+function selBar() { $('hCount').textContent = picked.size ? `${picked.size} selected` : 'Tap lifts to select'; $('hDel').disabled = !picked.size; }
 export function showHistory() {
   const sets = app.sets(), pb = bests(sets), list = sets.filter(s => lift === 'all' || s.lift === lift); press('hLift', lift);
   if (order !== 'new') { const key = {heavy: s => s.kg, one: s => firm(s) ? s.oneKg : 0, score: s => s.score ?? -1}[order]; list.sort((a, b) => key(b) - key(a) || (a.at < b.at ? 1 : -1)); }
-  $('hBar').hidden = $('hCsv').hidden = !sets.length; const box = $('hList'), note = app.state();
+  if (!list.length) picking = false; for (const id of picked) if (!picking || !list.some(s => s.id === id)) picked.delete(id); // never delete one that isn't on screen
+  $('hSel').hidden = !picking; $('vHistory').classList.toggle('picking', picking); selBar(); $('hAdd').hidden = picking; $('hPick').hidden = picking || !list.length;
+  $('hBar').hidden = !sets.length; $('hCsv').hidden = picking || !sets.length; const box = $('hList'), note = app.state();
   if (!sets.length) return void box.replaceChildren(note.loading ? el('p', {class: 'note', text: 'Loading your lifts…'}) : el('div', {class: 'card empty'}, el('h2', {text: 'No lifts yet'}), el('p', {text: 'Analyze a video and the lift is saved here by itself, with its tracking, so you can open and replay it any time.'}), el('div', {class: 'ctl'}, el('button', {class: 'go', text: 'Choose a video', onclick: () => $('file').click()}), el('button', {text: 'Add a set by hand', onclick: () => document.querySelector('.addSet').click()}))));
   const out = []; let month = '', rows;
   for (const s of list.slice(0, shown)) {
     const m = order === 'new' ? when(s, {month: 'long', year: 'numeric'}) : ''; if (!rows || m !== month) { month = m; if (m) out.push(el('h3', {text: m})); rows = el('div', {class: 'lifts'}); out.push(rows); }
     const left = leftOf(s), bits = [when(s), s.lastV ? `${fmt(s.lastV)} m/s last rep` : 'added by hand', s.score != null ? `score ${s.score}` : '', left == null ? '' : left > 5 ? '5+ reps left' : `${plural(Math.round(left), 'rep')} left`].filter(Boolean);
-    rows.append(el('button', {class: 'lift', onclick: () => app.open(s.id)}, s.thumb?.startsWith('data:image/') ? el('img', {src: s.thumb, alt: '', loading: 'lazy'}) : el('span', {class: 'pic', 'aria-hidden': 'true', text: NAME[s.lift][0]}),
+    rows.append(el('button', {class: 'lift', ...(picking ? {'aria-pressed': picked.has(s.id)} : {}), onclick: e => { if (!picking) return app.open(s.id); picked.has(s.id) ? picked.delete(s.id) : picked.add(s.id); e.currentTarget.setAttribute('aria-pressed', picked.has(s.id)); selBar(); }}, ...(picking ? [el('span', {class: 'tick', 'aria-hidden': 'true', text: '✓'})] : []), s.thumb?.startsWith('data:image/') ? el('img', {src: s.thumb, alt: '', loading: 'lazy'}) : el('span', {class: 'pic', 'aria-hidden': 'true', text: NAME[s.lift][0]}),
       el('span', {class: 'what'}, el('strong', {text: `${NAME[s.lift]}, ${w(s.kg)} × ${s.reps}`}), el('span', {class: 'note', text: bits.join(' · ')}), ...(s.note ? [el('span', {class: 'note quote', text: s.note})] : []), ...(pb.has(s.id) ? [el('span', {class: 'pb', text: 'New best 1RM'})] : [])),
       el('span', {class: 'end'}, el('span', {class: 'big', text: s.oneKg ? one(s.oneKg) : '–'}), el('span', {class: 'note', text: !s.oneKg ? 'no estimate' : firm(s) ? 'est. 1RM' : 'rough 1RM'}))));
   }

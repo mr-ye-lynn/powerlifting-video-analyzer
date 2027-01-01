@@ -734,11 +734,11 @@ const amend = ch => { flush(); const s = rec(); if (s) write({...s, ...ch}); };
 $('dDate').onchange = e => { if (e.target.value) amend({at: onDay(e.target.value, rec().at)}); }; $('dNote').onchange = e => amend({note: e.target.value.trim()});
 $('keepVid').oninput = e => { S.keepVid = e.target.checked; keep(); if (S.keepVid && !rec()?.video) keepVideo(); else if (copying) copyStop.abort(); };
 $('dropVid').onclick = async () => { const s = rec(); if (!s?.video) return; try { await store.dropVideo(s); } catch (e) { return toast(why(e, 'The video was not deleted.')); } await write({...s, video: null, mb: null}); details(); toast('The video was deleted. The tracking is still saved.'); };
-// Deleting a lift can be undone for a few seconds. Its tracking and video go after that.
-async function remove(s) {
-  clearTimeout(saveTmr); saveTmr = null; if (!await write(s, true)) return; const t = setTimeout(() => store.purge(s), 9500); if (cur === s.id) { copyStop?.abort(); showSample(); } if (view === 'analyze') location.hash = 'history'; toast('Lift deleted.', 'Undo', () => { clearTimeout(t); write(s); });
+// Deleting lifts can be undone for a few seconds. Their tracking and videos go after that, or when the page is closed.
+async function remove(list) {
+  clearTimeout(saveTmr); saveTmr = null; const ok = await Promise.all(list.map(s => write(s, true))), gone = list.filter((_, i) => ok[i]); if (!gone.length) return; const clear = () => { forget(); gone.forEach(s => store.purge(s)); }, t = setTimeout(clear, 9500), forget = () => { clearTimeout(t); removeEventListener('pagehide', clear); }; addEventListener('pagehide', clear); if (gone.some(s => s.id === cur)) { copyStop?.abort(); showSample(); } if (view === 'analyze') location.hash = 'history'; toast(gone.length < list.length ? `${gone.length} of ${list.length} lifts deleted. The rest are still here, so try those again.` : gone.length > 1 ? `${gone.length} lifts deleted.` : 'Lift deleted.', 'Undo', () => { forget(); gone.forEach(s => write(s)); });
 }
-$('dDel').onclick = () => remove(rec());
+$('dDel').onclick = () => remove([rec()]);
 // Opens a saved lift with its tracking, and its video when that was kept.
 async function openSet(id) {
   const s = sets.find(q => q.id === id); if (!s) return void (note.loading ? 0 : (toast('That lift isn’t in your history.'), location.hash = 'history')); if (id === cur && raw) return show('analyze');
@@ -756,7 +756,7 @@ function edit(s) {
   editing = s || null; const d = $('addDlg'), u = S.unit, k = v => Math.round((u === 'kg' ? v : v / KG) * 4) / 4; $('addH').textContent = s ? `${NAME[s.lift]}, ${k(s.kg)} ${u} × ${s.reps}` : 'Add a set by hand'; $('aUnit').textContent = `Weight, ${u}`; $('aDate').value = dayOf(s?.at || Date.now()); $('aLift').value = s?.lift || S.lift; $('aKg').value = s ? k(s.kg) : ''; $('aReps').value = s?.reps || ''; $('aRpe').value = s?.myRpe || ''; $('aNote').value = s?.note || '';
   $('aOld').textContent = s?.lastV ? `Last rep ${fmt(s.lastV)} m/s. Saved before tracking was kept with each lift, so there is no replay.` : ''; $('aDel').hidden = !s; $('aSave').textContent = s ? 'Save changes' : 'Add to history'; d.showModal();
 }
-$('aClose').onclick = () => $('addDlg').close(); $('aDel').onclick = () => { $('addDlg').close(); remove(editing); };
+$('aClose').onclick = () => $('addDlg').close(); $('aDel').onclick = () => { $('addDlg').close(); remove([editing]); };
 $('aForm').onsubmit = e => {
   e.preventDefault(); const v = +$('aKg').value, reps = Math.round(+$('aReps').value), my = +$('aRpe').value || null; if (!(v > 0 && reps > 0) || !$('aDate').value) return; const s = editing, kg = +inKg(v).toFixed(2), same = s && Math.abs(s.kg - kg) < .2 && s.reps === reps && (s.myRpe || null) === my, left = my ? 10 - my : s?.rpe ? 10 - s.rpe : null;
   write({...s, id: s?.id || newId(), at: onDay($('aDate').value, s?.at || Date.now()), lift: $('aLift').value, kg: same ? s.kg : kg, unit: S.unit, reps, myRpe: my, note: $('aNote').value.trim(), oneKg: same ? s.oneKg ?? null : left == null ? null : +maxes(kg, reps, left, my).one.toFixed(1)}); $('addDlg').close(); toast(s ? 'Changes saved.' : 'Added to your history.');
@@ -770,7 +770,7 @@ function show(v, hash) {
 function drawView() { if (view === 'history') showHistory(); else if (view === 'progress') showProgress(); else if (tab === 'details' && !$('results').hidden) details(); }
 function route() { const h = location.hash.slice(1); if (h) moved = true; if (h.startsWith('set-')) return openSet(h.slice(4)); scrollTo(0, 0); show(['history', 'progress'].includes(h) ? h : 'analyze'); }
 addEventListener('hashchange', route);
-start({sets: () => sets, unit: () => S.unit, open: id => { location.hash = 'set-' + id; if (location.hash === '#set-' + id && view !== 'analyze') openSet(id); }, edit, state: () => note, saveCsv: rows => saveFile('lifts.csv', new Blob([rows.map(r => r.join(',')).join('\n')], {type: 'text/csv'})).catch(e => { if (e.name !== 'AbortError' && e.code !== 'declined') toast(e.message || 'The file was not saved.'); })});
+start({sets: () => sets, unit: () => S.unit, open: id => { location.hash = 'set-' + id; if (location.hash === '#set-' + id && view !== 'analyze') openSet(id); }, edit, remove, state: () => note, saveCsv: rows => saveFile('lifts.csv', new Blob([rows.map(r => r.join(',')).join('\n')], {type: 'text/csv'})).catch(e => { if (e.name !== 'AbortError' && e.code !== 'declined') toast(e.message || 'The file was not saved.'); })});
 const ready = openStore(gotSets, t => { note.text = t; $('hNote').textContent = t; $('hNote').hidden = !t; }).then(s => {
   store = s; s.onchange = () => drawView(); note = {...note, loading: false}; $('where').textContent = {account: 'Saved to your account on claude.ai.', browser: 'Saved in this browser only. Clearing its data deletes them.', memory: 'This browser isn’t letting the page save, so lifts are lost when you close it.'}[s.kind];
   const h = location.hash; if (h.startsWith('#set-')) openSet(h.slice(5)); else if (!h && sets.length && !moved && !busy && isSample) location.hash = 'history'; else drawView();
