@@ -240,7 +240,7 @@ function poseSeries(raw, o, scale, t0, n, fs) {
   const tall = fr.map(f => Math.max(f.lm[29].y, f.lm[30].y) - f.lm[0].y).sort((a, b) => a - b), height = tall[Math.floor(tall.length * .95)] * scale * 1.08;
   // Body and plate at different distances from the camera: bar-to-foot distances mean nothing.
   const skew = raw.by !== 'height' && o.scaleBy !== 'height' && o.lift !== 'bench' && (height < 1.4 || height > 2.2);
-  return {p, at, seen, height, skew, sway, across, side: side ? 'right' : 'left', view, face,
+  return {p, at, seen, arms: Math.min(p.elbow.conf, p.wrist.conf) > .3, height, skew, sway, across, side: side ? 'right' : 'left', view, face,
     knee: ang('hip', 'knee', 'ankle'), hip: ang('shoulder', 'hip', 'knee'), elbow: ang('shoulder', 'elbow', 'wrist'),
     lean: Float64Array.from({length: n}, (_, i) => Math.atan2(Math.abs(p.shoulder.x[i] - p.hip.x[i]), p.shoulder.y[i] - p.hip.y[i]) * 180 / Math.PI)};
 }
@@ -318,13 +318,14 @@ export function checks(res, r, o) {
       add('Back lean at the start', deg(q.lean), 'info', r.s, '', 'From vertical.');
     }
   } else {
-    if (body) { const a = P.elbow[d0]; add('Starts locked out', deg(a), grade(a, 160, 148), d0, 'Start each rep with the elbows locked', 'Elbow angle before lowering.'); }
+    const arms = body && P.arms; // elbow angles mean nothing when the arms were not made out
+    if (arms) { const a = P.elbow[d0]; add('Starts locked out', deg(a), grade(a, 160, 148), d0, 'Start each rep with the elbows locked', 'Elbow angle before lowering.'); }
     lower(); level(); pause();
-    if (body) add('Forearm vertical', deg(q.forearm) + ' off', grade(-q.forearm, -12, -22), r.iLow, 'Stack the wrist over the elbow at the chest', 'Forearm angle from vertical when the bar is on the chest.');
+    if (arms) add('Forearm vertical', deg(q.forearm) + ' off', grade(-q.forearm, -12, -22), r.iLow, 'Stack the wrist over the elbow at the chest', 'Forearm angle from vertical when the bar is on the chest.');
     sink();
     if (body) {
       add('Hips stay down', q.hipLift < .02 ? 'still' : 'rise ' + cm(q.hipLift), grade(-q.hipLift, -.03, -.06), r.e, 'Keep your hips on the bench', 'Lifting off the bench fails the attempt.'); feet();
-      add('Elbows locked', deg(q.lockElbow), grade(q.lockElbow, 160, 148), r.e, 'Press all the way to lockout', 'Elbow angle at the top.');
+      if (arms) add('Elbows locked', deg(q.lockElbow), grade(q.lockElbow, 160, 148), r.e, 'Press all the way to lockout', 'Elbow angle at the top.');
       add('Touch point', cm(q.touch) + (q.touch >= 0 ? ' below' : ' above'), 'info', r.iLow, '', 'From the shoulder joint, along the body.');
     }
   }
@@ -353,7 +354,7 @@ export function live(res, r, i, o) {
   const foot = P.skew ? [] : [{name: 'Bar vs mid-foot', value: cm((res.x[i] - mid) * P.face), state: grade(-Math.abs(res.x[i] - mid), -.05, -.09)}];
   if (o.lift === 'bench') {
     const f = Math.atan2(Math.abs(p.wrist.x[i] - p.elbow.x[i]), Math.abs(p.wrist.y[i] - p.elbow.y[i])) * 180 / Math.PI, h = p.hip.y[i] - p.hip.y[r.d0 ?? r.s];
-    return [{name: 'Elbow', value: deg(P.elbow[i]), state: 'good', at: ['elbow']}, {name: 'Forearm off vertical', value: deg(f), state: grade(-f, -12, -22), at: ['elbow', 'wrist']}, {name: 'Hips vs start', value: cm(h), state: grade(-h, -.03, -.06), at: ['hip']}, {name: 'Bar vs shoulder', value: cm((p.shoulder.x[i] - res.x[i]) * P.face), state: 'info'}];
+    return [...(P.arms ? [{name: 'Elbow', value: deg(P.elbow[i]), state: 'good', at: ['elbow']}, {name: 'Forearm off vertical', value: deg(f), state: grade(-f, -12, -22), at: ['elbow', 'wrist']}] : []), {name: 'Hips vs start', value: cm(h), state: grade(-h, -.03, -.06), at: ['hip']}, {name: 'Bar vs shoulder', value: cm((p.shoulder.x[i] - res.x[i]) * P.face), state: 'info'}];
   }
   const a = [{name: 'Knee', value: deg(P.knee[i]), state: 'good', at: ['knee']}, {name: 'Back lean', value: deg(P.lean[i]), state: 'good', at: ['shoulder', 'hip']}];
   const h = p.knee.y[i] - p.hip.y[i];
@@ -374,7 +375,7 @@ export function indexAt(res, r, u) {
 export function shift(res, i, j, lift) { if (lift === 'deadlift') return [res.x[i] - res.x[j], res.y[i] - res.y[j]]; const q = res.pose.p[lift === 'bench' ? 'shoulder' : 'ankle']; return [q.x[i] - q.x[j], q.y[i] - q.y[j]]; }
 // Where rep a strays furthest from rep b.
 export function biggestGap(res, a, b, lift) {
-  const P = res.pose; if (!P || P.across || a === b) return null;
+  const P = res.pose; if (!P || P.across || a === b || lift === 'bench' && !P.arms) return null;
   let best = null;
   for (let u = lift === 'deadlift' ? 1 : 0; u <= 2; u += .02) {
     const i = indexAt(res, a, u), j = indexAt(res, b, u), [sx, sy] = shift(res, i, j, lift);
