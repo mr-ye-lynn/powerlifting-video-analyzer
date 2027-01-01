@@ -94,7 +94,7 @@ const cx = f => f.cam?.x || 0, cy = f => f.cam?.y || 0;
 /* raw: {frames:[{vt, cam:{x,y}?, bar:{x,y,c}|null, lm:[35×{x,y,v}]|null}], plateR (px)}
    o: {lift, load, slow, plateM (diameter, m), v1, perRep, pauseTarget} */
 export function analyze(raw, o) {
-  const L = LIFTS[o.lift], scale = o.plateM / 2 / raw.plateR, slow = o.slow || 1, warn = [];
+  const L = LIFTS[o.lift], tallPx = raw.by === 'height' || o.scaleBy === 'height' ? heightPx(raw, o.lift) : null, scale = tallPx ? o.heightM / tallPx : o.plateM / 2 / raw.plateR, slow = o.slow || 1, warn = [];
   const ok = raw.frames.filter(f => f.bar && f.bar.c > 0);
   if (ok.length < 15) return {error: 'The bar was only found in ' + ok.length + ' frames. Check the circle sits on the plate at the start of the set.'};
   const ts = ok.map(f => f.vt / slow), dt = median(ts.slice(1).map((t, i) => t - ts[i]));
@@ -107,14 +107,17 @@ export function analyze(raw, o) {
   const T = i => t0 + i / fs;
   const lost = 1 - ok.length / raw.frames.length;
   if (lost > 0.08) warn.push(`The bar was lost in ${Math.round(lost * 100)}% of frames, and those gaps are filled in with straight lines.`);
+  if (tallPx) warn.push(`Distances are scaled from your height, ${Math.round(o.heightM * 100)} cm, ${raw.by === 'height' ? 'and the bar is followed by your hands, because no plate was clear enough to measure' : 'not from the plate'}. Speeds are less exact than with a plate.`);
   if (median(ok.map(f => f.bar.c)) < .74) warn.push('The plate was hard to follow in this clip, so treat the speeds, reps left and 1RM as rough. A side view with the near plate fully in the shot works best.');
   if (fs < 24) warn.push('The video has few frames per second, so peak speeds read low.');
 
   const sway = Math.max(...ok.map(f => Math.hypot(cx(f), cy(f))));
   if (sway * scale > 0.04) warn.push(`The camera moved during the set by about ${Math.round(sway * scale * 100)} cm at the plate. That has been taken out of the speeds, but a phone that stays still is more accurate.`);
   const pose = poseSeries(raw, o, scale, t0, n, fs);
-  if (pose?.view === 'front') warn.push('This looks like a front or rear view. Bar speed is fine, but forward and back bar path, depth and joint angles need a side view.');
+  if (pose?.across) warn.push(`Filmed from ${pose.view === 'back' ? 'behind' : 'the front'}, so this measures bar speed${raw.frames.some(f => f.ends) ? ', bar tilt' : ''} and side-to-side movement. Depth, joint angles and forward drift need a side view.`);
 
+  // With both ends of the bar in view: how far the bar is off level, in degrees, compared with its usual angle.
+  let tilt = null; const two = ok.filter(f => f.ends); if (two.length > ok.length * .7) { const wide = median(two.map(f => Math.abs(f.ends[1].x - f.ends[0].x))), a = resample(two.map(f => f.vt / slow), two.map(f => Math.atan2(f.ends[1].y - f.ends[0].y, wide) * 180 / Math.PI), t0, n, fs); tilt = lowpass(a, fs, 3); }
   const lo = quant(y, 0.01), hi = quant(y, 0.99), range = hi - lo;
   const reps = [];
   if (range >= 0.08) {
@@ -189,7 +192,7 @@ export function analyze(raw, o) {
     r.pauseKind = pauseKind(r.pause);
   });
   const last = good.at(-1);
-  return {t0, fs, n, x, y, v, T, pose, reps: good, best, last, warn, scale, maxes: maxes(o.load, good.length, last.rir, o.rpe, last.sd)};
+  return {t0, fs, n, x, y, v, T, pose, tilt, reps: good, best, last, warn, scale, maxes: maxes(o.load, good.length, last.rir, o.rpe, last.sd)};
 }
 export function pauseKind(p) { return p == null ? null : p < 0.3 ? 'Touch and go' : p < 0.6 ? 'Brief stop' : p < 2 ? 'Paused' : 'Long pause'; }
 
@@ -204,13 +207,22 @@ export function maxes(load, reps, rir, rpeOverride, sd = 1) {
 
 // ---------- body ----------
 const J = {shoulder: 11, elbow: 13, wrist: 15, hip: 23, knee: 25, ankle: 27, heel: 29, toe: 31};
+// The lifter's full height in pixels: standing height when it can be seen, otherwise worked out from the longest sight of
+// the trunk and shins (Winter's body segment proportions).
+function heightPx(raw, lift) {
+  const F = raw.frames.filter(f => f.lm); if (F.length < 15) return null; const len = (a, b) => quant(F.map(f => Math.hypot(f.lm[a].x - f.lm[b].x, f.lm[a].y - f.lm[b].y)), .9);
+  const parts = Math.max(len(33, 34) / .288, len(25, 27) / .246, len(26, 28) / .246), feet = mean(F.map(f => Math.max(f.lm[29].v, f.lm[30].v)));
+  return lift === 'bench' || feet < .5 ? parts : quant(F.map(f => Math.max(f.lm[29].y, f.lm[30].y) - f.lm[0].y), .95) * 1.08;
+}
 function poseSeries(raw, o, scale, t0, n, fs) {
   const fr = raw.frames.filter(f => f.lm), slow = o.slow || 1;
   if (fr.length < 15) return null;
   const vis = s => mean(fr.map(f => mean([11, 23, 25, 27].map(j => f.lm[j + s].v)))), side = vis(0) >= vis(1) ? 0 : 1;
   const torso = median(fr.map(f => Math.hypot(f.lm[33].x - f.lm[34].x, f.lm[33].y - f.lm[34].y)));
   const wide = median(fr.map(f => Math.abs(f.lm[11].x - f.lm[12].x))) / (torso || 1);
-  const view = o.lift === 'bench' ? (torso * scale > 0.3 ? 'side' : 'front') : wide > 0.62 ? 'front' : wide > 0.38 ? 'angled' : 'side';
+  // From in front or behind the plates look narrow and the hands sit wide apart. From behind, the lifter's left is on our left.
+  const hands = median(fr.map(f => Math.abs(f.lm[15].x - f.lm[16].x))) / (torso || 1), across = raw.k < .58 || (o.lift === 'bench' ? torso * scale <= 0.3 : wide > 0.62 || hands > .95), behind = median(fr.map(f => f.lm[12].x - f.lm[11].x)) > 0;
+  const view = across ? (behind && o.lift !== 'bench' ? 'back' : 'front') : o.lift !== 'bench' && wide > 0.38 ? 'angled' : 'side';
   const p = {};
   for (const k in J) {
     const seen = fr.filter(f => f.lm[J[k] + side].v > 0.3), use = seen.length > fr.length * 0.3 ? seen : fr;
@@ -218,6 +230,8 @@ function poseSeries(raw, o, scale, t0, n, fs) {
     if (!a) return null;
     p[k] = {x: lowpass(a, fs, 4), y: lowpass(b, fs, 4), conf: mean(fr.map(f => f.lm[J[k] + side].v))};
   }
+  // How far the hips sit to one side of the middle of the feet.
+  let sway = null; if (across && o.lift !== 'bench') { const a = resample(fr.map(f => f.vt / slow), fr.map(f => (f.lm[34].x - (f.lm[27].x + f.lm[28].x) / 2) * scale), t0, n, fs); if (a && mean(fr.map(f => Math.min(f.lm[27].v, f.lm[28].v))) > .5) sway = lowpass(a, fs, 3); }
   // Was the body really seen near this moment, or is it only filled in between two sightings?
   const seen = new Uint8Array(n); for (const f of fr) { const c = Math.round((f.vt / slow - t0) * fs), w = Math.ceil(.15 * fs); for (let i = Math.max(0, c - w); i <= Math.min(n - 1, c + w); i++) seen[i] = 1; }
   const at = (k, i) => [p[k].x[i], p[k].y[i]], ang = (a, b, c) => Float64Array.from({length: n}, (_, i) => angle(at(a, i), at(b, i), at(c, i)));
@@ -225,8 +239,8 @@ function poseSeries(raw, o, scale, t0, n, fs) {
     : Math.sign(median(fr.map(f => f.lm[31 + side].x - f.lm[29 + side].x))) || 1;
   const tall = fr.map(f => Math.max(f.lm[29].y, f.lm[30].y) - f.lm[0].y).sort((a, b) => a - b), height = tall[Math.floor(tall.length * .95)] * scale * 1.08;
   // Body and plate at different distances from the camera: bar-to-foot distances mean nothing.
-  const skew = o.lift !== 'bench' && (height < 1.4 || height > 2.2);
-  return {p, at, seen, height, skew, side: side ? 'right' : 'left', view, face,
+  const skew = raw.by !== 'height' && o.scaleBy !== 'height' && o.lift !== 'bench' && (height < 1.4 || height > 2.2);
+  return {p, at, seen, height, skew, sway, across, side: side ? 'right' : 'left', view, face,
     knee: ang('hip', 'knee', 'ankle'), hip: ang('shoulder', 'hip', 'knee'), elbow: ang('shoulder', 'elbow', 'wrist'),
     lean: Float64Array.from({length: n}, (_, i) => Math.atan2(Math.abs(p.shoulder.x[i] - p.hip.x[i]), p.shoulder.y[i] - p.hip.y[i]) * 180 / Math.PI)};
 }
@@ -265,7 +279,7 @@ const bodySeen = (res, r) => { let k = 0; const a = r.d0 ?? r.s; for (let i = a;
 /* Checks for one rep: {name, value, state: good|close|fix|info, i: the moment it is settled, tip, note}.
    Body checks need a side view. 'info' is shown but never scored. o.paused and o.count add the pause check. */
 export function checks(res, r, o) {
-  const q = r.pose, P = res.pose, body = q && P.view !== 'front' && bodySeen(res, r), out = [], {x, y, v, fs} = res;
+  const q = r.pose, P = res.pose, body = q && !P.across && bodySeen(res, r), out = [], {x, y, v, fs} = res;
   const cm = m => Math.abs(m * 100).toFixed(0) + ' cm', deg = a => a.toFixed(0) + '°', sec = t => t.toFixed(1) + ' s';
   const add = (name, value, state, i, tip, note) => out.push({name, value, state, i, tip, note});
   const d0 = r.d0 ?? r.s, span = (a, b, f) => { let p = Infinity, m = -Infinity; for (let i = a; i <= b; i++) { p = Math.min(p, f(i)); m = Math.max(m, f(i)); } return m - p; };
@@ -275,10 +289,13 @@ export function checks(res, r, o) {
   const sink = () => { let d = 0, top = y[r.s]; for (let i = r.s; i <= r.e; i++) { top = Math.max(top, y[i]); d = Math.max(d, top - y[i]); } add('Bar keeps rising', d < .005 ? 'yes' : 'sinks ' + (d * 100).toFixed(1) + ' cm', grade(-d, -.01, -.02), r.e, 'Keep driving: the bar sank on the way up', 'Downward movement before lockout fails the lift in competition.'); };
   const feet = () => { if (P.p.toe.conf < .5) return; const m = span(d0, r.e, i => (P.p.heel.x[i] + P.p.toe.x[i]) / 2); add('Feet stay still', cm(m), grade(-m, -.04, -.07), r.e, 'Plant your feet: they shifted ' + cm(m), 'How far the foot moves during the rep.'); };
   const path = () => { const m = span(r.s, r.e, i => x[i]); add('Bar path straight', cm(m) + ' drift', grade(-m, -.06, -.1), r.e, `Keep the bar path straight: it drifted ${cm(m)}`, 'Forward and back movement on the way up.'); };
+  // From behind or in front: does the bar stay level, and do the hips stay over the feet? Both compared with the start of the rep.
+  const level = () => { const a = o.lift === 'deadlift' ? r.s : d0; if (res.tilt) { let m = a; for (let i = a; i <= r.e; i++) if (Math.abs(res.tilt[i] - res.tilt[a]) > Math.abs(res.tilt[m] - res.tilt[a])) m = i; const t = res.tilt[m] - res.tilt[a], side = t > 0 ? 'left' : 'right'; add('Bar stays level', Math.abs(t).toFixed(1) + '°', grade(-Math.abs(t), -2.5, -5), m, `Keep the bar level: the ${side} side of the picture got ${Math.abs(t).toFixed(0)}° high`, 'The most the bar tipped compared with the start of the rep. Needs both plates in the shot.'); }
+    if (P?.sway && bodySeen(res, r)) { let m = a; for (let i = a; i <= r.e; i++) if (Math.abs(P.sway[i] - P.sway[a]) > Math.abs(P.sway[m] - P.sway[a])) m = i; const t = P.sway[m] - P.sway[a]; add('Hips stay centred', cm(t) + (Math.abs(t) < .005 ? '' : t > 0 ? ' right' : ' left'), grade(-Math.abs(t), -.04, -.07), m, `Stay even on both legs: the hips moved ${cm(t)} to the ${t > 0 ? 'right' : 'left'} of the picture`, 'Sideways movement of the hips over the feet.'); } };
   const foot = (name, tip) => !P.skew && add(name, cm(q.foot) + (q.foot >= 0 ? ' forward' : ' back'), grade(-Math.abs(q.foot), -.05, -.09), q.footI, tip, 'Distance from the bar to the middle of the foot.');
   if (o.lift === 'squat') {
     if (body) tall('Starts standing tall', d0, 'Stand fully tall before you descend');
-    lower();
+    lower(); level();
     if (body) add('Depth', q.depth >= 0 ? cm(q.depth) + ' below' : cm(q.depth) + ' above', grade(q.depth, .02, -.04), r.iLow, 'Go deeper: get the hips clearly below the knees', 'Hip joint against knee joint. Judges use the hip crease and the top of the knee, so within 4 cm is unsettled.');
     pause();
     if (body) {
@@ -292,7 +309,7 @@ export function checks(res, r, o) {
       foot('Bar over mid-foot at start', 'Start with the bar over the middle of your foot');
       if (q.shoot != null) add('Hips rise with the bar', q.shoot.toFixed(1) + '×', grade(-q.shoot, -1.4, -2), q.shootI, 'Hips shot up first: push the floor away for longer', 'Hip rise compared with shoulder rise off the floor.');
     }
-    pause();
+    level(); pause();
     if (body) path(); // no foot check: the plates hide the feet
     sink();
     if (body) {
@@ -302,7 +319,7 @@ export function checks(res, r, o) {
     }
   } else {
     if (body) { const a = P.elbow[d0]; add('Starts locked out', deg(a), grade(a, 160, 148), d0, 'Start each rep with the elbows locked', 'Elbow angle before lowering.'); }
-    lower(); pause();
+    lower(); level(); pause();
     if (body) add('Forearm vertical', deg(q.forearm) + ' off', grade(-q.forearm, -12, -22), r.iLow, 'Stack the wrist over the elbow at the chest', 'Forearm angle from vertical when the bar is on the chest.');
     sink();
     if (body) {
@@ -330,7 +347,8 @@ export function phaseAt(res, r, i, lift) {
 }
 // Numbers that change with every frame. at: the joint or pair of joints each one is measured on.
 export function live(res, r, i, o) {
-  const P = res.pose; if (!P || P.view === 'front') return [];
+  const P = res.pose; if (!P) return [];
+  if (P.across) { const a = o.lift === 'deadlift' ? r.s : r.d0 ?? r.s, t = res.tilt && res.tilt[i] - res.tilt[a], h = P.sway && P.sway[i] - P.sway[a]; return [...(t == null ? [] : [{name: 'Bar tilt', value: Math.abs(t).toFixed(1) + '°', state: grade(-Math.abs(t), -2.5, -5)}]), ...(h == null ? [] : [{name: 'Hips off centre', value: Math.abs(h * 100).toFixed(0) + ' cm', state: grade(-Math.abs(h), -.04, -.07)}])]; }
   const p = P.p, deg = a => Math.round(a) + '°', cm = m => (m >= 0 ? '+' : '−') + Math.abs(m * 100).toFixed(0) + ' cm', mid = (p.heel.x[i] + p.toe.x[i]) / 2;
   const foot = P.skew ? [] : [{name: 'Bar vs mid-foot', value: cm((res.x[i] - mid) * P.face), state: grade(-Math.abs(res.x[i] - mid), -.05, -.09)}];
   if (o.lift === 'bench') {
@@ -356,7 +374,7 @@ export function indexAt(res, r, u) {
 export function shift(res, i, j, lift) { if (lift === 'deadlift') return [res.x[i] - res.x[j], res.y[i] - res.y[j]]; const q = res.pose.p[lift === 'bench' ? 'shoulder' : 'ankle']; return [q.x[i] - q.x[j], q.y[i] - q.y[j]]; }
 // Where rep a strays furthest from rep b.
 export function biggestGap(res, a, b, lift) {
-  const P = res.pose; if (!P || P.view === 'front' || a === b) return null;
+  const P = res.pose; if (!P || P.across || a === b) return null;
   let best = null;
   for (let u = lift === 'deadlift' ? 1 : 0; u <= 2; u += .02) {
     const i = indexAt(res, a, u), j = indexAt(res, b, u), [sx, sy] = shift(res, i, j, lift);
@@ -397,3 +415,9 @@ export function loadPlates(total, bar, collars, unit) {
   for (const s of sizes) while (side >= s - 1e-6) { out.push(s); side -= s; }
   return {out, rest: side * 2};
 }
+// ---------- history ----------
+// Sets stopped far from failure say little about a 1RM, so they never count as a best.
+export const firm = s => s.oneKg > 0 && (s.myRpe >= 6 || (s.rir != null ? s.rir <= 4.5 : s.rpe > 5.5));
+export const leftOf = s => s.myRpe ? 10 - s.myRpe : s.rir ?? (s.rpe ? 10 - s.rpe : null);
+// Ids of sets whose estimated 1RM beat every earlier one of that lift.
+export function bests(sets) { const top = {}, out = new Set(); for (const s of [...sets].sort((a, b) => a.at < b.at ? -1 : 1)) if (firm(s)) { if (top[s.lift] && s.oneKg > top[s.lift] + .25) out.add(s.id); top[s.lift] = Math.max(top[s.lift] || 0, s.oneKg); } return out; }

@@ -28,7 +28,7 @@ export function barMoves(bars) {
     const y = ok.map(p => p.y), x = ok.map(p => p.x), range = (quant(y, .96) - quant(y, .04)) / b.r, side = (quant(x, .96) - quant(x, .04)) / b.r, tp = turningPoints(y, Math.max(.75, Math.min(1.3, range * .45)) * b.r), reps = [];
     for (let k = 0; k + 1 < tp.length; k++) if (!tp[k].top && tp[k + 1].top) { const rise = (y[tp[k + 1].i] - y[tp[k].i]) / b.r; if (rise < 4.5 && ok[tp[k + 1].i].t - ok[tp[k].i].t < 30) reps.push({low: tp[k].i, top: tp[k + 1].i, prev: tp[k - 1]?.i ?? null, rise}); }
     const typical = reps.length ? median(reps.map(r => r.rise)) : 0;
-    return {r: b.r, sc: b.sc, ok, y, range, side, c: ok.reduce((s, p) => s + p.c, 0) / ok.length, seen: ok.length / n, reps: reps.filter(r => r.rise > .6 * typical && r.rise < 1.5 * typical), cam};
+    return {r: b.r, k: b.k ?? 1, sc: b.sc, hands: b.hands, ok, y, range, side, c: ok.reduce((s, p) => s + p.c, 0) / ok.length, seen: ok.length / n, reps: reps.filter(r => r.rise > .6 * typical && r.rise < 1.5 * typical), cam};
   }).filter(Boolean);
 }
 // Scan samples around each rise of the bar, when the lifter must be holding it.
@@ -42,10 +42,28 @@ function grip(track, bar) {
   const hx = median(use.map(q => Math.abs(hands(q.lm).x - cam(q).x - q.p.x))) / L, lean = quant(use.map(({lm}) => Math.atan2(Math.abs(lm[NECK].x - lm[PELVIS].x), lm[PELVIS].y - lm[NECK].y) * 180 / Math.PI), .25), off = median(ny.map(Math.abs)) / L, hOff = median(hy.map(Math.abs)) / L;
   const lift = lean > 52 ? 'bench' : off < .5 ? 'squat' : 'deadlift', loose = (lift === 'squat' ? wob(ny) : wob(hy)) / L;
   const bars = use.map(by), own = use.map(q => (lift === 'squat' ? q.lm[NECK].y : hands(q.lm).y) - cam(q).y), along = corr(own, bars); if (along < .45) return null; // moving, but not with this bar
+  // The hands stay on the bar, so both must travel about as far. A shirt or a belt moves with the lifter, but less,
+  // while a plate nearer the phone than the lifter looks as if it travels further.
+  const hr = use.map(q => hands(q.lm).y - cam(q).y), far = Math.log((quant(hr, .95) - quant(hr, .05)) / (rise * bar.r)), slip = 2.5 * Math.max(0, far - .25, -far - .7);
   // From the front or an angle a plate is out to the side, so a circle on the chest is a logo or a shadow.
-  const wide = median(use.map(q => Math.abs(q.lm[11].x - q.lm[12].x))) / L, onChest = lift !== 'bench' && wide > .4 && median(use.map(({p, lm}) => { const x = p.x + bar.cam[p.i].x, y = bar.cam[p.i].y - p.y; return Math.abs(x - lm[NECK].x) < .6 * Math.abs(lm[11].x - lm[12].x) + .2 * L && y > lm[NECK].y - .1 * L && y < lm[PELVIS].y ? 1 : 0; })) > .5;
-  return {L, lift, along, hold: 1.5 + 1.2 * (along - .7) - 2.2 * loose - .8 * (lift === 'squat' ? off : hOff) - .35 * Math.max(0, hx - 1) - 2 * Math.max(0, Math.abs(Math.log(bar.r / L / .45)) - .5) - (onChest ? 2 : 0) - .3 * (1 - use.length / all.length)};
+  const wide = median(use.map(q => Math.abs(q.lm[11].x - q.lm[12].x))) / L, onChest = !bar.hands && lift !== 'bench' && wide > .4 && median(use.map(({p, lm}) => { const x = p.x + bar.cam[p.i].x, y = bar.cam[p.i].y - p.y; return Math.abs(x - lm[NECK].x) < .6 * Math.abs(lm[11].x - lm[12].x) + .2 * L && y > lm[NECK].y - .1 * L && y < lm[PELVIS].y ? 1 : 0; })) > .5;
+  return {L, lift, along, hold: 1.5 + 1.2 * (along - .7) - 2.2 * loose - .8 * (lift === 'squat' ? off : hOff) - .35 * Math.max(0, hx - 1) - 2 * Math.max(0, Math.abs(Math.log(bar.r / L / .45)) - .5) - (onChest ? 2 : 0) - slip - .3 * (1 - use.length / all.length)};
 }
+// The same bar's other end: same size, well to the side, rising and falling together. Seen from behind, in front and at an angle.
+function twins(a, b) {
+  if (a === b || Math.abs(Math.log(a.r / b.r)) > .4) return false; const m = new Map(a.ok.map(p => [p.i, p])), use = b.ok.filter(p => m.has(p.i)); if (use.length < 8) return false;
+  const r = (a.r + b.r) / 2, gap = median(use.map(p => Math.abs(p.x - m.get(p.i).x))); return gap > 2.6 * r && gap < 11 * r && Math.abs(Math.log(a.range / b.range)) < .35 && corr(use.map(p => m.get(p.i).y), use.map(p => p.y)) > .93;
+}
+// Is b the rim around a, where a is only the hub or a printed ring? Both then move as one, about the same middle.
+function rimOf(a, b) {
+  if (a === b || b.hands || a.hands || b.r < 1.2 * a.r || b.r > 2.3 * a.r || b.c < a.c - .08 || b.seen < .85 * a.seen || b.reps.length < a.reps.length) return false;
+  const m = new Map(a.ok.map(p => [p.i, p])), use = b.ok.filter(p => m.has(p.i)); return use.length > 7 && median(use.map(p => Math.hypot(p.x - m.get(p.i).x, p.y - m.get(p.i).y - (median(use.map(q => q.y - m.get(q.i).y)))))) < .3 * a.r && Math.abs(median(use.map(q => q.y - m.get(q.i).y))) < .5 * a.r && Math.abs(median(use.map(q => q.x - m.get(q.i).x))) < .5 * a.r && Math.abs(Math.log(b.range * b.r / (a.range * a.r))) < .25;
+}
+/* Nothing plate-like to follow: an empty bar, tiny plates, or plates out of the shot. The hands hold the bar, so each
+   person's hands stand in for one. */
+export const handBars = frames => link(frames).map(k => { const L = quant(k.map(q => torso(q.lm)), .7), at = new Map(k.map(q => [q.t, q.lm])); return {r: .45 * L, k: 1, sc: .3, hands: true, path: frames.map(f => { const lm = at.get(f.t), h = lm && hands(lm); return h && Math.max(lm[15].v, lm[16].v) > .5 ? {t: f.t, x: h.x, y: h.y, c: .9} : {t: f.t, x: 0, y: 0, c: 0}; })}; });
+// Both hands and the torso length of everyone whose hands are apart in this frame, for finding plates seen edge-on.
+export const gripsIn = (tracks, t) => tracks.flatMap(k => { const q = k.find(q => q.t === t); return q && q.lm[15].v > .4 && q.lm[16].v > .4 ? [{a: q.lm[15], b: q.lm[16], L: quant(k.map(p => torso(p.lm)), .7)}] : []; });
 // Several reps of the same height are a strong sign; one rise could be anything.
 const even = R => { const m = median(R.map(r => r.rise)), off = median(R.map(r => Math.abs(r.rise - m))) / m; return .3 + .35 * (Math.min(4, R.length) - 1) * Math.max(0, 1 - off / .2); };
 // Two circles that are not on the same plate.
@@ -60,15 +78,15 @@ export function findLift(frames, bars, tapped, only) {
   for (const b of moves) {
     if (!b.reps.length || b.range < .7) continue;
     // a steel plate keeps its pattern as it moves, a shirt or a chest does not
-    const s = 1.8 + 9 * (Math.min(.93, b.c) - .87) + .8 * b.seen + 2 * b.sc + even(b.reps) - (b.range < .6 * median(b.reps.map(r => r.rise)) ? .9 : 0) - 1.1 * Math.min(1.5, b.side / b.range) + .25 * Math.min(2, b.r / 30);
-    for (const k of [null, ...pool]) { const g = k && grip(k, b); if (k && !(g?.hold > 0)) continue; const v = s + (k ? g.hold + .6 * (k.at(-1).t - k[0].t) / span : -.2); all.push({v, bar: b, lifter: k, L: g?.L, lift: g?.lift || null, hold: g?.hold ?? 0}); }
+    const s = 1.8 + 9 * (Math.min(.93, b.c) - .87) + .8 * b.seen + 2 * b.sc + even(b.reps) - (b.range < .6 * median(b.reps.map(r => r.rise)) ? .9 : 0) - 1.1 * Math.min(1.5, b.side / b.range) + .25 * Math.min(2, b.r / 30) + (moves.some(q => twins(b, q)) ? 1 : 0) - (moves.some(q => rimOf(b, q)) ? 1 : 0) - (b.hands ? 1.6 : 0);
+    for (const k of b.hands ? pool : [null, ...pool]) { const g = k && grip(k, b); if (k && !(g?.hold > 0) || b.hands && (b.range * b.r < .3 * g.L || b.range * b.r > 2.2 * g.L)) continue; const v = s + (k ? g.hold + .6 * (k.at(-1).t - k[0].t) / span : -.2); all.push({v, bar: b, lifter: k, L: g?.L, lift: g?.lift || null, hold: g?.hold ?? 0}); }
   }
-  if (!all.length) return null; const best = all.sort((a, b) => b.v - a.v)[0], agree = !elsewhere(best.bar, all.find(q => !q.lifter)?.bar || best.bar); return {...best, all, agree, others: tracks.filter(k => k !== best.lifter), sure: !!best.lifter && best.v > 3.8 && (best.bar.reps.length > 1 || best.hold > .75 && agree) && !all.some(q => q.v > best.v - .4 && elsewhere(q.bar, best.bar))};
+  if (!all.length) return null; const best = all.sort((a, b) => b.v - a.v)[0], twin = best.bar.hands ? null : moves.filter(q => twins(best.bar, q)).sort((a, b) => b.c - a.c)[0] || null, agree = !elsewhere(best.bar, all.find(q => !q.lifter)?.bar || best.bar); return {...best, all, agree, twin, others: tracks.filter(k => k !== best.lifter), sure: !!best.lifter && best.v > 3.8 && (best.bar.reps.length > 1 || best.hold > .75 && agree && !best.bar.hands) && !all.some(q => q.v > best.v - .4 && elsewhere(q.bar, best.bar) && !twins(q.bar, best.bar) && !(q.lifter === best.lifter && (q.bar.hands || best.bar.hands && q.bar.reps.length <= best.bar.reps.length)) && !(!q.lifter && best.hold > 1.4 && best.bar.reps.length > 1 && q.bar.sc < 1))};
 }
 /* A closer look: where to search for the person on each of the likeliest bars. Across a busy frame the body model
    notices whoever is biggest, so the lifter can be missed until the view is cropped to the bar. */
 export function closeUps(found, W, H, n = 2) {
-  const out = []; for (const q of found.all.filter(q => !q.lifter)) {
+  const out = []; for (const q of found.all.filter(q => !q.lifter && !q.bar.hands)) {
     if (out.length >= n) break; if (out.some(o => !elsewhere(o.bar, q.bar))) continue; const b = q.bar, r = b.r, at = moving(b).map(p => ({t: p.t, x: p.x + b.cam[p.i].x, y: b.cam[p.i].y - p.y})); if (!at.length) continue;
     const xs = at.map(p => p.x), ys = at.map(p => p.y), x = Math.max(0, Math.min(...xs) - 4.5 * r), y = Math.max(0, Math.min(...ys) - 4.5 * r), t = at.map(p => p.t);
     out.push({bar: b, from: Math.min(...t), to: Math.max(...t), box: {x, y, w: Math.min(W, Math.max(...xs) + 4.5 * r) - x, h: Math.min(H, Math.max(...ys) + 4.5 * r) - y}});

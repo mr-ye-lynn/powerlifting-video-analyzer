@@ -1,30 +1,31 @@
 import {LIFTS, analyze, checks, score, gradable, tipFor, calibrate, profile, loadPlates, pctOfMax, heldFor, maxes, live, phaseAt, startOf, moment, indexAt, shift, biggestGap, PHASES} from './core.js';
-import {Gray, PlateTracker, CameraTracker, findPlate, follow, followCircles} from './track.js';
+import {Gray, PlateTracker, CameraTracker, findPlate, findShape, findNarrow, follow, followCircles} from './track.js';
 import {openFrames, readFrames} from './frames.js';
-import {findLift, closeUps, addPeople, setSpan, expect, cropFor, pickLifter} from './people.js';
+import {findLift, closeUps, addPeople, setSpan, expect, cropFor, pickLifter, link, gripsIn, handBars} from './people.js';
 import {sampleSet} from './sample.js';
 import {C, FONTS, SIDE, TOP, drawPanel} from './panel.js';
-const $ = i => document.getElementById(i), NS = 'http://www.w3.org/2000/svg', KG = 0.45359237;
-const el = (t, a = {}, ...kids) => { const e = document.createElement(t); for (const k in a) k === 'text' ? e.textContent = a[k] : k.startsWith('on') ? e.addEventListener(k.slice(2), a[k]) : e.setAttribute(k, a[k]); e.append(...kids); return e; };
-const sv = (p, t, a = {}, text) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); if (text != null) e.textContent = text; p.append(e); return e; };
-const fmt = (v, d = 2) => v == null || !isFinite(v) ? '–' : v.toFixed(d);
+import {$, el, sv, fmt, plural, nice, NAME, KG, showTip, hideTip} from './dom.js';
+import {pack, unpack, fillBodies} from './pack.js';
+import {openStore} from './store.js';
+import {start, showHistory, showProgress} from './history.js';
 
-const S = {lift: 'squat', unit: 'kg', load: 160, paused: false, count: 1, barW: 20, collars: true, plateMm: 450, slow: 1, fps: 30, src: 'plate', model: 'full', steady: true};
+const S = {lift: 'squat', unit: 'kg', load: 160, paused: false, count: 1, barW: 20, collars: true, plateMm: 450, slow: 1, fps: 30, model: 'full', steady: true, height: 175, keepVid: false}, DEF = {...S, load: 100};
 const mySet = {}; // what the person last typed, kept apart from the sample's numbers
 try { const q = JSON.parse(localStorage.getItem('lift-settings') || '{}'); for (const k in q) if (k in S) mySet[k] = q[k]; } catch {}
-const keep = () => { if (isSample) return; Object.assign(mySet, S); try { localStorage.setItem('lift-settings', JSON.stringify(S)); } catch {} };
-let isSample = true, raw = sampleSet(), res = null, rep = 0, vt = 0, playing = false, stopAt = null, setup = null, busy = false, scan = null, found = null, picked = {}, url = null, clip = null, tab = 'score', sets = [], saved = false;
+const keep = () => { if (isSample || old) return; Object.assign(mySet, S); try { localStorage.setItem('lift-settings', JSON.stringify(S)); } catch {} };
+let isSample = true, raw = sampleSet(), res = null, rep = 0, vt = 0, playing = false, stopAt = null, setup = null, busy = false, scan = null, found = null, picked = {}, url = null, clip = null, tab = 'score', sets = [];
+let cur = null, old = false, off0 = 0; // the saved lift on screen, whether it was opened from the history, and where its kept video starts
 const vid = $('vid'), cv = $('cv'), screen = cv.getContext('2d'), pc = $('panel');
 let g = screen; // what the drawing functions below draw on
 const onto = (ctx, fn) => { const was = g; g = ctx; try { fn(); } finally { g = was; } };
 const fitCanvas = (w, h) => { cv.width = w; cv.height = h; cv.style.width = `min(100%, ${(74 * w / h).toFixed(2)}vh)`; };
 const say = (t, bad) => { $('status').textContent = t; $('status').className = bad ? 'bad' : ''; };
-const step = () => S.unit === 'kg' ? 2.5 : 5, NAME = {squat: 'Squat', bench: 'Bench press', deadlift: 'Deadlift'};
+const step = () => S.unit === 'kg' ? 2.5 : 5;
 
 function showSettings() {
   for (const id of ['lift', 'unit']) for (const b of $(id).children) { b.setAttribute('aria-pressed', b.dataset.v === S[id]); b.disabled = id === 'lift' && isSample && b.dataset.v !== 'squat'; }
   $('barW').replaceChildren(...(S.unit === 'kg' ? [20, 15, 25] : [45, 35, 55]).map(v => el('option', {value: v, text: v + ' ' + S.unit})));
-  for (const id of ['load', 'count', 'barW', 'plateMm', 'slow', 'fps', 'src', 'model']) $(id).value = S[id];
+  for (const id of ['load', 'count', 'barW', 'plateMm', 'slow', 'fps', 'model', 'height']) $(id).value = S[id];
   for (const id of ['paused', 'collars', 'steady']) $(id).checked = S[id];
   summary(); drawBarbell();
 }
@@ -32,19 +33,19 @@ function summary() {
   $('setSum').textContent = `${NAME[S.lift]}, ${S.load} ${S.unit}${S.paused ? `, ${S.count} count pause` : ''}`; $('countBox').hidden = !S.paused;
   $('countNote').textContent = `One count is one second ${{squat: 'at the bottom', bench: 'on the chest', deadlift: 'held partway up'}[S.lift]}.`;
 }
-const changed = () => { summary(); drawBarbell(); keep(); recompute(); };
+const changed = () => { summary(); drawBarbell(); keep(); recompute(); saveSoon(); };
 for (const id of ['lift', 'unit']) $(id).addEventListener('click', e => {
   const v = e.target.dataset.v; if (!v || v === S[id]) return;
   if (id === 'unit') { S.load = Math.round(S.load * (v === 'lb' ? 1 / KG : KG) * 2) / 2; S.barW = v === 'kg' ? 20 : 45; }
-  if (id === 'lift') picked.lift = true; S[id] = v; showSettings(); keep(); recompute();
+  if (id === 'lift') picked.lift = true; S[id] = v; showSettings(); keep(); recompute(); saveSoon();
 });
-for (const id of ['load', 'barW', 'plateMm', 'slow', 'fps']) $(id).addEventListener('input', () => { const v = parseFloat($(id).value); if (!(v > 0)) return; S[id] = v; changed(); });
+for (const id of ['load', 'barW', 'plateMm', 'slow', 'fps', 'height']) $(id).addEventListener('input', () => { const v = parseFloat($(id).value); if (!(v > 0)) return; S[id] = v; changed(); });
 for (const [id, d] of [['less', -1], ['more', 1]]) $(id).onclick = () => { S.load = Math.max(step(), S.load + d * step()); $('load').value = S.load; changed(); };
 $('count').addEventListener('input', () => { const v = Math.round(+$('count').value); if (v >= 1 && v <= 10) { S.count = v; changed(); } });
 for (const [id, d] of [['cLess', -1], ['cMore', 1]]) $(id).onclick = () => { S.count = Math.min(10, Math.max(1, S.count + d)); $('count').value = S.count; changed(); };
-for (const id of ['src', 'model']) $(id).addEventListener('input', () => { S[id] = $(id).value; keep(); });
+for (const id of ['model']) $(id).addEventListener('input', () => { S[id] = $(id).value; keep(); });
 for (const id of ['paused', 'collars', 'steady']) $(id).addEventListener('input', () => { S[id] = $(id).checked; changed(); });
-$('myRpe').addEventListener('input', () => recompute());
+$('myRpe').addEventListener('input', () => { recompute(); saveSoon(); });
 
 // ---------- barbell ----------
 const SPEC = {kg: {25: ['#d22630', 450, 27], 20: ['#1c5bb8', 450, 23], 15: ['#f0b90b', 400, 21], 10: ['#1e8a4c', 325, 21], 5: ['#f4f4f2', 228, 20], 2.5: ['#2b2e30', 190, 16], 1.25: ['#aeb4b8', 160, 13], .5: ['#aeb4b8', 134, 10], .25: ['#aeb4b8', 112, 9]},
@@ -74,10 +75,16 @@ const near = t => { const f = raw.frames; let a = 0, b = f.length - 1; while (a 
 const idx = t => res?.v ? Math.min(res.n - 1, Math.max(0, Math.round((t / S.slow - res.t0) * res.fs))) : 0;
 const vtOf = i => (res.t0 + i / res.fs) * S.slow;
 function backdrop(src) {
+  if (raw?.bare) return ground();
   if (!raw?.sample) return void (src ? src(g, cv.width, cv.height) : g.drawImage(vid, 0, 0, cv.width, cv.height));
   const s = raw; g.fillStyle = '#34383b'; g.fillRect(0, 0, s.W, s.H); g.fillStyle = '#3d4245'; for (let x = 40; x < s.W; x += 220) g.fillRect(x, 0, 3, s.ground);
   g.fillStyle = '#a9835a'; g.fillRect(0, s.ground, s.W, s.H); g.fillStyle = '#8c6b48'; g.fillRect(0, s.ground, s.W, 5);
   g.fillStyle = '#1f2224'; g.fillRect(648, 190, 16, s.ground - 190); g.fillRect(610, s.ground - 12, 130, 12); g.fillRect(618, 300, 34, 10);
+}
+// An old lift opened without its video: the tracking on a plain ground.
+function ground() {
+  const s = raw, F = s.frames.filter(f => f.lm), y = s.floor ??= F.length ? Math.max(...F.filter((f, i) => i % 9 === 0).map(f => Math.max(f.lm[29].y, f.lm[30].y, f.lm[31].y, f.lm[32].y))) + 6 : s.H; g.fillStyle = '#16151d'; g.fillRect(0, 0, s.W, s.H); g.fillStyle = '#211f2a'; g.fillRect(0, y, s.W, s.H);
+  const f = frameAt(vt), d = f.bar?.c > 0 && !f.ends && s.by !== 'height'; if (d) { g.fillStyle = '#3b3748'; g.beginPath(); g.ellipse(f.bar.x, f.bar.y, s.plateR * (s.k || 1), s.plateR, 0, 0, 7); g.fill(); }
 }
 function figure(f) { // simulated lifter
   const p = i => [f.lm[i].x, f.lm[i].y], limb = (c, w, ...q) => { g.strokeStyle = c; g.lineWidth = w; g.lineCap = g.lineJoin = 'round'; g.beginPath(); q.forEach((a, i) => i ? g.lineTo(...p(a)) : g.moveTo(...p(a))); g.stroke(); };
@@ -92,14 +99,14 @@ function frameAt(t) {
   const F = raw.frames, a = near(t), A = F[a], B = F[t > A.vt ? a + 1 : a - 1]; if (!A || !B) return A;
   const u = (t - A.vt) / (B.vt - A.vt); if (!(u > 0 && u < 1) || Math.abs(B.vt - A.vt) > .2) return A;
   const m = (p, q) => p && q ? {...p, x: p.x + (q.x - p.x) * u, y: p.y + (q.y - p.y) * u} : p;
-  return {...A, bar: m(A.bar, B.bar), cam: m(A.cam, B.cam), lm: A.lm && B.lm ? A.lm.map((p, k) => m(p, B.lm[k])) : A.lm};
+  return {...A, bar: m(A.bar, B.bar), cam: m(A.cam, B.cam), ends: A.ends && B.ends ? A.ends.map((e, k) => m(e, B.ends[k])) : A.ends, lm: A.lm && B.lm ? A.lm.map((p, k) => m(p, B.lm[k])) : A.lm};
 }
 const CHAIN = ['shoulder', 'hip', 'knee', 'ankle', 'toe'], ARM = ['shoulder', 'elbow', 'wrist'];
 const repAt = i => { const R = res.reps; let k = 0; R.forEach((q, j) => { if (i >= startOf(q, S.lift, res.fs)) k = j; }); return k; };
 function overlay(t) {
   if (!raw.frames.length) return; const f = frameAt(t), u = cv.width / 900 + cv.height / 2400 + .1, i = idx(t);
   if (raw.sample) figure(f);
-  const r = res?.reps?.[res.v ? repAt(i) : 0], ox = f.cam?.x || 0, oy = f.cam?.y || 0, z = res?.scale, px = (x, y) => [x / z + ox, oy - y / z], P = res?.pose, side = P && P.view !== 'front';
+  const r = res?.reps?.[res.v ? repAt(i) : 0], ox = f.cam?.x || 0, oy = f.cam?.y || 0, z = res?.scale, px = (x, y) => [x / z + ox, oy - y / z], P = res?.pose, side = P && !P.across;
   const stroke = (pts, w, c, edge = '#0b0c0dcc') => { g.lineCap = g.lineJoin = 'round'; for (const [W, k] of [[w + 3, edge], [w, c]]) { g.beginPath(); pts.forEach(p => g.lineTo(...p)); g.lineWidth = W * u; g.strokeStyle = k; g.stroke(); } };
   const dot = ([x, y], s, c, edge = '#15151c', w = 2) => { g.beginPath(); g.arc(x, y, s * u, 0, 7); g.fillStyle = c; g.fill(); if (w) { g.lineWidth = w * u; g.strokeStyle = edge; g.stroke(); } };
   const label = (s, x, y, a = 'center') => { g.font = `600 ${15 * u}px Barlow,Arial,sans-serif`; g.textAlign = a; g.lineWidth = 4 * u; g.strokeStyle = '#0b0c0dcc'; g.strokeText(s, x, y); g.fillStyle = '#fff'; g.fillText(s, x, y); g.textAlign = 'left'; };
@@ -132,25 +139,26 @@ function overlay(t) {
       });
     }
   }
+  if (f.ends) for (const e of f.ends) { g.lineWidth = 3 * u; g.strokeStyle = C.up; g.beginPath(); g.ellipse(e.x, e.y, Math.max(3, e.r * e.k), e.r, 0, 0, 7); g.stroke(); }
   if (f.bar?.c > 0) { dot([f.bar.x, f.bar.y], 4, '#fff', '#15151c', 1.5); g.beginPath(); g.arc(f.bar.x, f.bar.y, 13 * u, 0, 7); g.lineWidth = 3.5 * u; g.strokeStyle = C.up; g.stroke(); }
 }
 // What the white ghost is compared with.
 let pair = null; // [rep index, reference index]
 const ranked = () => res.reps.map((q, k) => k).sort((a, b) => (res.reps[b].score ?? 0) - (res.reps[a].score ?? 0) || res.reps[b].mcv - res.reps[a].mcv);
-function ghost(r) { if (!$('showGhost').checked || !pair || !res.pose || res.pose.view === 'front') return null; const ref = res.reps[pair[1]]; return ref === r ? null : {ref, gap: biggestGap(res, r, ref, S.lift)}; }
+function ghost(r) { if (!$('showGhost').checked || !pair || !res.pose || res.pose.across) return null; const ref = res.reps[pair[1]]; return ref === r ? null : {ref, gap: biggestGap(res, r, ref, S.lift)}; }
 
 // ---------- coach panel ----------
 function coach(t, off) { // off: outside the tracked part of the clip
   const i = idx(t), R = res.reps, k = repAt(i), r = R[k], begun = i >= startOf(r, S.lift, res.fs), o = opts(), sec = v => v == null ? '–' : v.toFixed(1) + ' s', done = q => q.checks.filter(c => begun && i >= c.i || q.n - 1 < k);
   const sc = q => gradable(q.checks) && q.n - 1 <= k ? score(done(q)) : null, end = i >= r.e, when = (v, at = r.e) => begun && i >= at ? v : '–', last = k === R.length - 1, m = maxes(S.load, r.n, r.rir, last ? o.rpe : null, r.sd), left = last && o.rpe ? 10 - o.rpe : r.rir;
-  const tipRep = end ? r : R[k - 1], view = {side: 'side view', angled: 'angled view', front: 'front view'}[res.pose?.view] || 'bar only';
+  const tipRep = end ? r : R[k - 1], view = {side: 'side view', angled: 'angled view', front: 'front view', back: 'from behind'}[res.pose?.view] || 'bar only';
   const nums = [...(S.lift === 'deadlift' ? [] : [['Lowering', when(sec(r.tDown), r.d1 ?? r.e)]]), ['Time up', when(sec(r.tUp))], ['Average speed', when(fmt(r.mcv) + ' m/s')], ['Peak speed', when(fmt(r.pcv) + ' m/s', r.pk)], ['Speed vs rep 1', k ? when((r.mcv >= R[0].mcv ? '+' : '−') + Math.abs(Math.round((r.mcv / R[0].mcv - 1) * 100)) + '%') : '–'], ['Reps left', when(left > 5 ? '5+' : String(Math.round(left)))], ['Estimated 1RM', when(round(m.one) + ' ' + S.unit)]];
   if (S.paused) nums.push(['Pause', when(sec(heldFor(r, S.lift)), S.lift === 'deadlift' ? r.e : r.s)]);
   let lo = Infinity, hi = -Infinity, vm = .1; for (let j = 0; j < res.n; j++) { lo = Math.min(lo, res.y[j]); hi = Math.max(hi, res.y[j]); vm = Math.max(vm, Math.abs(res.v[j])); }
   return {lift: S.lift, title: NAME[S.lift], load: `${S.load} ${S.unit}`, bar: barShapes, sub: `${view}, rep ${k + 1} of ${R.length}`, score: sc(r), phases: PHASES[S.lift].map((p, j) => S.paused && j === 1 && S.lift !== 'deadlift' ? 'pause' : p), phase: phaseAt(res, r, i, S.lift), cur: k,
     reps: R.map(q => ({score: sc(q), states: q.checks.map(c => q.n - 1 < k || q === r && begun && i >= c.i ? c.state : 'wait')})),
     chart: {y: res.y, v: res.v, n: res.n, i, marks: R.map(q => startOf(q, S.lift, res.fs)), lo, hi, top: hi, vm}, now: i / res.fs, total: (res.n - 1) / res.fs, speed: off ? 0 : res.v[i], nums, live: live(res, r, i, S).map(l => off || !res.pose.seen[i] ? {...l, value: '–', state: 'wait'} : l),
-    checks: r.checks.map(c => ({...c, state: begun && i >= c.i ? c.state : 'wait'})), tip: tipRep && tipFor(tipRep.checks), hint: !res.pose || res.pose.view === 'front' ? 'Film from the side for joint angles and a score' : ''};
+    checks: r.checks.map(c => ({...c, state: begun && i >= c.i ? c.state : 'wait'})), tip: tipRep && tipFor(tipRep.checks), hint: !res.pose || res.pose.across ? 'Film from the side for joint angles and a score' : ''};
 }
 let hits = [];
 function paintPanel() {
@@ -161,12 +169,12 @@ pc.onclick = e => { const b = pc.getBoundingClientRect(), x = e.clientX - b.left
 
 function drawSetup() {
   const s = setup; g.drawImage(vid, 0, 0, cv.width, cv.height); const u = cv.width / 500;
-  for (const [w, c] of [[6, '#0b0c0d'], [3, '#ffd23e']]) { g.strokeStyle = c; g.lineWidth = w * u; g.beginPath(); g.arc(s.x, s.y, s.r, 0, 7); g.moveTo(s.x - s.r * .2, s.y); g.lineTo(s.x + s.r * .2, s.y); g.moveTo(s.x, s.y - s.r * .2); g.lineTo(s.x, s.y + s.r * .2); g.stroke(); }
+  for (const [w, c] of [[6, '#0b0c0d'], [3, '#ffd23e']]) { g.strokeStyle = c; g.lineWidth = w * u; g.beginPath(); if (s.src === 'hands') continue; for (const e of [s, ...(s.twin ? [s.twin] : [])]) { g.moveTo(e.x + e.r * e.k, e.y); g.ellipse(e.x, e.y, e.r * e.k, e.r, 0, 0, 7); } g.moveTo(s.x, s.y - s.r * .2); g.lineTo(s.x, s.y + s.r * .2); g.moveTo(s.x - s.r * .2 * s.k, s.y); g.lineTo(s.x + s.r * .2 * s.k, s.y); g.stroke(); }
   if (found?.lifter) { const q = expect(found.lifter, tOf('t0')).filter(p => p.v > .3), xs = q.map(p => p.x), ys = q.map(p => p.y); if (q.length > 7) { g.strokeStyle = C.good; g.lineWidth = 3 * u; g.strokeRect(Math.min(...xs) - 12 * u, Math.min(...ys) - 12 * u, Math.max(...xs) - Math.min(...xs) + 24 * u, Math.max(...ys) - Math.min(...ys) + 24 * u); } }
-  g.fillStyle = '#ffd23e'; g.strokeStyle = '#0b0c0d'; g.lineWidth = 2 * u; g.beginPath(); g.arc(s.x + s.r, s.y, 8 * u, 0, 7); g.fill(); g.stroke();
+  if (s.src !== 'hands') for (const [x, y] of [[s.x + s.r * s.k, s.y], [s.x, s.y + s.r]]) { g.fillStyle = '#ffd23e'; g.strokeStyle = '#0b0c0d'; g.lineWidth = 2 * u; g.beginPath(); g.arc(x, y, 8 * u, 0, 7); g.fill(); g.stroke(); }
 }
 function paint() {
-  if (setup) return setup.ready ? drawSetup() : undefined;
+  if ($('vAnalyze').hidden) return; if (setup) return setup.ready ? drawSetup() : undefined; if (stilling && !playing && !busy) return;
   backdrop(); if (!busy) { overlay(vt); paintPanel(); }
   const [a, b] = span(); if (document.activeElement !== $('scrub') || playing) $('scrub').value = (vt - a) / (b - a) * 1000;
   for (const s of document.querySelectorAll('.head-line')) { const x = s._x?.(vt / S.slow); s.setAttribute('visibility', x == null ? 'hidden' : 'visible'); if (x != null) { s.setAttribute('x1', x); s.setAttribute('x2', x); } }
@@ -178,20 +186,20 @@ let lastTick = 0, loopId = 0;
 function tick(now) {
   if (!playing) return;
   const [a, b] = span();
-  if (raw.sample) { vt += Math.min(.1, (now - lastTick) / 1000) * +$('rate').value; } else vt = vid.currentTime;
+  if (raw.sample || raw.bare) { vt += Math.min(.1, (now - lastTick) / 1000) * +$('rate').value; } else vt = vid.currentTime + off0;
   lastTick = now;
-  if (vt >= (stopAt ?? b) || (!raw.sample && vid.ended)) { vt = Math.min(vt, stopAt ?? b); pause(); }
+  if (vt >= (stopAt ?? b) || (!raw.sample && !raw.bare && vid.ended)) { vt = Math.min(vt, stopAt ?? b); pause(); }
   paint(); loopId = requestAnimationFrame(tick);
 }
-function pause() { playing = false; stopAt = null; cancelAnimationFrame(loopId); if (!raw?.sample) vid.pause(); $('play').textContent = 'Play'; }
+function pause() { playing = false; stopAt = null; cancelAnimationFrame(loopId); if (!raw?.sample && !raw?.bare) vid.pause(); $('play').textContent = 'Play'; }
 async function play(from, to) {
   if (!raw || busy || setup) return; pause(); const [a, b] = span();
   if (from != null) vt = from; else if (vt >= b - .05) vt = a;
   stopAt = to ?? null;
-  if (!raw.sample) { vid.muted = !$('sound').checked; vid.playbackRate = +$('rate').value; await seek(vt); try { await vid.play(); } catch { return say('The browser blocked playback. Press Play again.', true); } }
+  if (!raw.sample && !raw.bare) { vid.muted = !$('sound').checked; vid.playbackRate = +$('rate').value; await seek(vt); try { await vid.play(); } catch { return say('The browser blocked playback. Press Play again.', true); } }
   playing = true; $('play').textContent = 'Pause'; lastTick = performance.now(); loopId = requestAnimationFrame(tick);
 }
-async function go(t) { pause(); const [a, b] = span(); vt = Math.min(b, Math.max(a, t)); if (!raw.sample) await seek(vt); paint(); }
+async function go(t) { pause(); stillNo++; stilling = false; stillKey = ''; const [a, b] = span(); vt = Math.min(b, Math.max(a, t)); if (!raw.sample) await seek(vt); paint(); clearTimeout(stillTmr); stillTmr = setTimeout(() => { if (tab === 'score' && view === 'analyze' && res?.reps?.length && !playing) stills(); }, 250); }
 $('play').onclick = () => playing ? pause() : play();
 const nudge = d => { if (!raw || busy || setup) return; const k = Math.min(raw.frames.length - 1, Math.max(0, near(vt) + d)); go(raw.frames[k].vt); };
 $('prevF').onclick = () => nudge(-1); $('nextF').onclick = () => nudge(1);
@@ -204,14 +212,15 @@ $('sound').oninput = () => { vid.muted = !$('sound').checked; };
 // Seek, then report the time stamp of the frame actually shown (null = browser did not say).
 let seekQ = Promise.resolve();
 function seek(t) {
+  if (raw?.bare) return Promise.resolve(null);
   return seekQ = seekQ.then(() => new Promise(done => {
     let mt = null, sought = false, over = false, h;
     const end = () => { if (over) return; over = true; clearTimeout(guard); if (h && vid.cancelVideoFrameCallback) vid.cancelVideoFrameCallback(h); vid.removeEventListener('seeked', on); done(mt); };
     const on = () => { sought = true; mt != null || !vid.requestVideoFrameCallback ? end() : setTimeout(end, 70); };
     const guard = setTimeout(end, 4000);
     vid.addEventListener('seeked', on);
-    if (vid.requestVideoFrameCallback) h = vid.requestVideoFrameCallback((_, m) => { mt = m.mediaTime; if (sought) end(); });
-    vid.currentTime = Math.min(t, Math.max(0, vid.duration - .001));
+    if (vid.requestVideoFrameCallback) h = vid.requestVideoFrameCallback((_, m) => { mt = m.mediaTime + off0; if (sought) end(); });
+    vid.currentTime = Math.min(Math.max(0, t - off0), Math.max(0, vid.duration - .001));
   }));
 }
 
@@ -243,18 +252,19 @@ function bodies(canvas, {x, y, w, h}, still) {
 const wc = document.createElement('canvas'), wg = wc.getContext('2d', {willReadFrequently: true});
 const grab = () => { wg.drawImage(vid, 0, 0, wc.width, wc.height); return Gray.from(wg.getImageData(0, 0, wc.width, wc.height)); };
 function mode(m) { // 'results' | 'setup' | 'busy'
-  $('results').hidden = pc.hidden = $('playCtl').hidden = $('layers').hidden = $('export').hidden = m !== 'results'; $('setup').hidden = m !== 'setup'; $('soundChip').hidden = isSample;
-  if (m === 'setup') setBox(true); if (m === 'results') setBox(false); $('run').hidden = m !== 'setup' && (isSample || m === 'busy'); $('run').className = m === 'setup' ? 'go' : ''; $('run').textContent = m === 'results' ? 'Fix the tracking' : 'Analyze the set';
+  $('results').hidden = pc.hidden = $('playCtl').hidden = $('layers').hidden = $('export').hidden = m !== 'results'; $('setup').hidden = m !== 'setup'; $('soundChip').hidden = isSample || !!raw?.bare;
+  if (m === 'setup') { setBox(true); tapOn = setup?.src === 'hands' ? 'none' : 'plate'; for (const b of $('tapSeg').children) b.setAttribute('aria-pressed', b.dataset.v === tapOn); tapUi(); } if (m === 'results') setBox(false); $('run').hidden = m !== 'setup' && (isSample || old || m === 'busy'); $('run').className = m === 'setup' ? 'go' : ''; $('run').textContent = m === 'results' ? 'Fix the tracking' : 'Analyze the set';
   $('cancel').hidden = $('prog').hidden = m !== 'busy'; cv.classList.toggle('setup', m === 'setup'); $('sampleBtn').hidden = isSample;
 }
 $('file').onchange = async () => {
   const f = $('file').files[0]; $('file').value = ''; if (!f) return;
   if (busy) { stopRun = true; await runDone; }
+  flush(); cur = null; off0 = 0; openNo++; show('analyze', true);
   pause(); if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(f); clip = f; say('Opening the video…');
   const good = await new Promise(r => { vid.onloadeddata = () => r(true); vid.onerror = () => r(false); vid.src = url; vid.load(); });
   if (!good || !vid.videoWidth) return say('This browser can’t read that video. On a computer, iPhone clips often need Safari, or set Camera to “Most Compatible” under Formats and export as MP4.', true);
   if (!isFinite(vid.duration)) { vid.currentTime = 1e7; await new Promise(r => { vid.ondurationchange = () => isFinite(vid.duration) && r(); setTimeout(r, 3000); }); }
-  if (isSample) { isSample = false; Object.assign(S, {load: 100}, mySet); $('myRpe').value = ''; showSettings(); }
+  if (isSample || old) { isSample = old = false; Object.assign(S, DEF, mySet); } $('myRpe').value = ''; showSettings();
   raw = null; res = null; pair = null; const k = Math.min(1, 960 / Math.max(vid.videoWidth, vid.videoHeight));
   wc.width = Math.round(vid.videoWidth * k); wc.height = Math.round(vid.videoHeight * k); const z = Math.min(1600, Math.max(960, vid.videoWidth, vid.videoHeight)) / Math.max(vid.videoWidth, vid.videoHeight); fitCanvas(Math.round(vid.videoWidth * z), Math.round(vid.videoHeight * z));
   $('t0').value = 0; $('t1').value = 1000; $('cr').min = Math.round(Math.min(cv.width, cv.height) * .03); $('cr').max = Math.round(Math.min(cv.width, cv.height) * .45);
@@ -296,6 +306,11 @@ async function auto() {
       }
       f = findLift(s.frames, s.bars);
     }
+    const look = async (from, part) => { for (const b of await followCircles(s.shots, async q => { $('prog').value = from + part * q; await new Promise(r => setTimeout(r)); if (stopRun) throw Error('stopped'); }, (gr, k) => findNarrow(gr, gripsIn(tracks, s.frames[k].t).map(q => ({a: {x: q.a.x / s.k, y: q.a.y / s.k}, b: {x: q.b.x / s.k, y: q.b.y / s.k}, L: q.L / s.k}))))) s.bars.push(toCv(b, s.k)); }, tracks = bodyOk ? link(s.frames) : [];
+    if (bodyOk && !f?.sure) { // not a plain side view: look for narrow plates beside the hands, then make do with the hands
+      say('Trying other angles. Meanwhile, set the weight on the bar.'); await look(.7, .3); f = findLift(s.frames, s.bars);
+      if (!f?.sure) { const h = findLift(s.frames, [...s.bars, ...handBars(s.frames)]); if (h?.sure) { f = h; s.bars.push(...handBars(s.frames)); } }
+    }
     scan = s; found = f;
   } catch (e) { if (e.message !== 'stopped') console.error(e); }
   busy = false; await useFound(); if (found?.sure && !stopRun) return track();
@@ -304,21 +319,21 @@ async function auto() {
 const toCv = (b, k) => ({...b, r: b.r * k, path: b.path.map(p => ({...p, x: p.x * k, y: p.y * k}))});
 // Take the trim, lift and plate position from what was found.
 async function useFound(keepPlate) {
-  const D = vid.duration, f = found; setup = setup || {x: cv.width / 2, y: cv.height / 2, r: Math.min(cv.width, cv.height) * .15, touched: false};
+  const D = vid.duration, f = found; setup = setup || {x: cv.width / 2, y: cv.height / 2, r: Math.min(cv.width, cv.height) * .15, k: 1, twin: null, src: 'plate', touched: false};
   if (!f || !f.sure && !picked.plate) return; if (f.lift && !picked.lift && f.lift !== S.lift) { S.lift = f.lift; showSettings(); }
   if (!picked.trim) { const s = setSpan({...f, lift: S.lift}, D); $('t0').value = Math.floor(s.from / D * 1000); $('t1').value = Math.ceil(s.to / D * 1000); }
   if (!keepPlate || !picked.trim) await plateAtStart();
 }
 // Where the found plate is at the start of the trim, fitted to its rim.
 async function plateAtStart() {
-  const b = found?.bar; if (!b) return; const t = tOf('t0'), p = b.ok.reduce((a, q) => Math.abs(q.t - t) < Math.abs(a.t - t) ? q : a), k = cv.width / wc.width, x = p.x + b.cam[p.i].x, y = b.cam[p.i].y - p.y;
-  setup = {...setup, x, y, r: b.r, ready: false}; await seek(t); const q = findPlate(grab(), {x: x / k, y: y / k}, true);
-  if (setup && q && Math.abs(Math.log(q.r * k / b.r)) < .5) Object.assign(setup, {x: q.x * k, y: q.y * k, r: q.r * k}); if (setup) { setup.ready = true; $('cr').value = setup.r; }
+  const b = found?.bar; if (!b) return; const t = tOf('t0'), k = cv.width / wc.width; setup = {...setup, src: b.hands ? 'hands' : 'plate', ready: false}; await seek(t); const shot = grab();
+  const put = b => { const p = b.ok.reduce((a, q) => Math.abs(q.t - t) < Math.abs(a.t - t) ? q : a), x = p.x + b.cam[p.i].x, y = b.cam[p.i].y - p.y, q = b.hands ? null : findShape(shot, {x: x / k, y: y / k}, {r: b.r / k, k: b.k}); return q && Math.abs(Math.log(q.r * k / b.r)) < .35 ? {x: q.x * k, y: q.y * k, r: q.r * k, k: q.k} : {x, y, r: b.r, k: b.k}; };
+  if (setup) Object.assign(setup, put(b), {twin: found.twin && Math.min(b.k, found.twin.k) < .75 ? put(found.twin) : null}); if (setup) { setup.ready = true; $('cr').value = setup.r; }
 }
 // One tap on the plate is enough to find the lifter, the lift and the set again.
 async function fromTap() {
   if (!scan) return; const t = tOf('t0'), k = scan.shots.reduce((a, q, i) => Math.abs(q.t - t) < Math.abs(scan.shots[a].t - t) ? i : a, 0), s = setup;
-  const b = toCv(follow(scan.shots, k, {x: s.x / scan.k, y: s.y / scan.k, r: s.r / scan.k, sc: 9}), scan.k), f = findLift(scan.frames, [b, ...scan.bars], picked.person, true); if (!setup) return;
+  const b = toCv(follow(scan.shots, k, {x: s.x / scan.k, y: s.y / scan.k, r: s.r / scan.k, k: s.k, sc: 9}), scan.k), f = findLift(scan.frames, [b, ...scan.bars], picked.person, true); if (!setup) return;
   if (!f) { if (!(found?.hold > .6)) found = null; say('Plate set. Trim to your set if the clip is long, then press Analyze.'); return; }
   found = f; picked.plate = true; await useFound(); drawSetup(); say(`Found ${{squat: 'a squat', bench: 'a bench press', deadlift: 'a deadlift'}[S.lift]}, ${plural(setSpan({...f, lift: S.lift}, vid.duration).reps, 'rep')}. Change the lift if that’s wrong, then press Analyze.`);
 }
@@ -326,26 +341,31 @@ const tOf = id => vid.duration * $(id).value / 1000;
 let guessNo = 0;
 async function atStart(force) {
   const no = ++guessNo; if (!setup) return; if (force) setup.touched = false; setup.ready = false;
-  if ((found?.sure || picked.plate) && !setup.touched) await plateAtStart(); else { await seek(tOf('t0')); if (no !== guessNo || !setup) return; if (!setup.touched) { const k = cv.width / wc.width, p = findPlate(grab()); if (p) Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k}); $('cr').value = setup.r; } }
+  if ((found?.sure || picked.plate) && !setup.touched) await plateAtStart(); else { await seek(tOf('t0')); if (no !== guessNo || !setup) return; if (!setup.touched) { const k = cv.width / wc.width, p = findPlate(grab()); if (p) Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k, k: 1, twin: null}); $('cr').value = setup.r; } }
   if (no !== guessNo || !setup) return; setup.ready = true; drawSetup(); say('Tap the near plate or the lifter if either is wrong, then press Analyze.');
 }
-let tapOn = 'plate'; $('tapSeg').onclick = e => { const v = e.target.dataset.v; if (!v) return; tapOn = v; for (const b of $('tapSeg').children) b.setAttribute('aria-pressed', b.dataset.v === v); $('plateFit').hidden = v !== 'plate'; $('tapNote').textContent = v === 'plate' ? 'The yellow circle should sit on the rim. Drag it, or its dot, if it misses.' : 'The green box should be around the person lifting. Tap them if it isn’t.'; };
+let tapOn = 'plate'; $('tapSeg').onclick = e => { const v = e.target.dataset.v; if (!v) return; tapOn = v; for (const b of $('tapSeg').children) b.setAttribute('aria-pressed', b.dataset.v === v); tapUi(); if (v === 'none') useHands(); else if (v === 'plate' && setup?.src === 'hands') { setup.src = 'plate'; if (found?.bar.hands) found = {...found, bar: null}; atStart(true); } };
+function tapUi() { const v = tapOn; $('plateFit').hidden = v !== 'plate'; $('handFit').hidden = v !== 'none'; $('tapNote').textContent = {plate: 'The yellow outline should sit on the rim. Tap a plate, or drag the two dots to fit an oval or edge-on plate.', lifter: 'The green box should be around the person lifting. Tap them if it isn’t.', none: 'Follows the lifter’s hands, for an empty bar or plates out of the shot. Your height sets the scale.'}[v]; }
+// No plate to measure: follow the hands of the lifter already found, or of whoever moves like a lift.
+function useHands() {
+  if (!setup) return; setup.src = 'hands'; setup.twin = null; const f = scan && findLift(scan.frames, handBars(scan.frames), picked.person); if (f) { found = f; picked.plate = true; useFound().then(() => setup?.ready && drawSetup()); say(`Following the hands: ${NAME[f.lift].toLowerCase()}, ${plural(setSpan(f, vid.duration).reps, 'rep')}. Check your height, then press Analyze.`); } else { drawSetup(); say('Check your height and trim to your set, then press Analyze.'); }
+}
 let tmr; $('t0').oninput = () => { picked.trim = true; if (+$('t0').value > +$('t1').value - 10) $('t0').value = +$('t1').value - 10; clearTimeout(tmr); tmr = setTimeout(() => atStart(), 160); if (setup) setup.touched = false; };
 $('t1').oninput = () => { picked.trim = true; if (+$('t1').value < +$('t0').value + 10) $('t1').value = +$('t0').value + 10; guessNo++; clearTimeout(tmr); tmr = setTimeout(async () => { await seek(tOf('t1')); if (setup) { g.drawImage(vid, 0, 0, cv.width, cv.height); } }, 120); };
 $('t1').onchange = () => { clearTimeout(tmr); tmr = setTimeout(async () => { await seek(tOf('t0')); if (setup) { setup.ready = true; drawSetup(); } }, 1200); };
-$('cr').oninput = () => { setup.r = +$('cr').value; setup.touched = true; drawSetup(); }; $('find').onclick = () => atStart(true);
+$('cr').oninput = () => { setup.r = +$('cr').value; setup.twin = null; setup.touched = true; drawSetup(); }; $('find').onclick = () => atStart(true);
 const at = e => { const b = cv.getBoundingClientRect(); return [(e.clientX - b.left) * cv.width / b.width, (e.clientY - b.top) * cv.height / b.height, cv.width / b.width]; };
 let drag = null;
-cv.addEventListener('pointerdown', e => { if (!setup?.ready) return; const [x, y, k] = at(e), s = setup; if (tapOn === 'lifter') return tapLifter(x, y); drag = Math.hypot(x - s.x - s.r, y - s.y) < 24 * k ? {size: true} : Math.hypot(x - s.x, y - s.y) < s.r + 8 * k ? {dx: s.x - x, dy: s.y - y, tap: [x, y, k]} : {dx: 0, dy: 0, tap: [x, y, k]}; cv.setPointerCapture(e.pointerId); move(e); });
-const move = e => { if (!drag || !setup) return; const [x, y] = at(e), s = setup; s.touched = true; if (drag.size) { s.r = Math.max(8, Math.hypot(x - s.x, y - s.y)); $('cr').value = s.r; } else { s.x = x + drag.dx; s.y = y + drag.dy; } drawSetup(); };
+cv.addEventListener('pointerdown', e => { if (!setup?.ready) return; const [x, y, k] = at(e), s = setup; if (tapOn === 'lifter') return tapLifter(x, y); if (tapOn === 'none') return; drag = Math.hypot(x - s.x, y - s.y - s.r) < 24 * k ? {size: true} : Math.hypot(x - s.x - s.r * s.k, y - s.y) < 24 * k ? {wide: true} : Math.hypot(x - s.x, y - s.y) < s.r + 8 * k ? {dx: s.x - x, dy: s.y - y, tap: [x, y, k]} : {dx: 0, dy: 0, tap: [x, y, k]}; cv.setPointerCapture(e.pointerId); move(e); });
+const move = e => { if (!drag || !setup) return; const [x, y] = at(e), s = setup; s.touched = true; if (drag.size) { s.r = Math.max(8, Math.hypot(x - s.x, y - s.y)); $('cr').value = s.r; } else if (drag.wide) s.k = Math.min(1, Math.max(.08, Math.abs(x - s.x) / s.r)); else { s.twin = null; s.x = x + drag.dx; s.y = y + drag.dy; } drawSetup(); };
 cv.addEventListener('pointermove', move); cv.addEventListener('pointercancel', () => { drag = null; });
 cv.addEventListener('pointerup', e => { // a tap on the middle of a plate fits the circle to its rim
   const d = drag; drag = null; if (!d?.tap || !setup) return; const [x, y] = at(e); if (Math.hypot(x - d.tap[0], y - d.tap[1]) > 3 * d.tap[2]) return;
-  const k = cv.width / wc.width, p = findPlate(grab(), {x: x / k, y: y / k}, true); if (p) { Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k}); $('cr').value = setup.r; drawSetup(); } setTimeout(fromTap, 30);
+  const k = cv.width / wc.width, p = findShape(grab(), {x: x / k, y: y / k}); if (p) { Object.assign(setup, {x: p.x * k, y: p.y * k, r: p.r * k, k: p.k, twin: null}); $('cr').value = setup.r; drawSetup(); } setTimeout(fromTap, 30);
 });
 function tapLifter(x, y) {
   if (!scan) return say('Press Find the plate again first.', true); picked.person = {t: tOf('t0'), x, y}; const b = found?.bar && findLift(scan.frames, scan.bars, picked.person);
-  if (b?.lifter) { found = {...b, bar: found.bar, lift: b.lift}; drawSetup(); say('That’s the lifter now. Press Analyze.'); } else say('No body was found there. Try another moment with the Start slider.', true);
+  if (b?.lifter) { found = {...b, bar: found.bar, twin: found.twin, lift: b.lift}; drawSetup(); say('That’s the lifter now. Press Analyze.'); } else say('No body was found there. Try another moment with the Start slider.', true);
 }
 
 // ---------- tracking ----------
@@ -361,48 +381,51 @@ function region(a, b, s) {
   const k = found?.lifter?.filter(q => q.t > a - .5 && q.t < b + .5); if (!k || k.length < 4) return {x: 0, y: 0, w: cv.width, h: cv.height};
   const c = k.map(q => cropFor(q.lm, cv.width, cv.height)), x = Math.min(...c.map(q => q.x), s.x), y = Math.min(...c.map(q => q.y)); return {x, y, w: Math.max(...c.map(q => q.x + q.w), s.x) - x, h: Math.max(...c.map(q => q.y + q.h), s.y) - y};
 }
-// Body points are measured on every other frame; the ones between are filled in.
-function fillBodies(F) { let a = -1; F.forEach((f, i) => { if (!f.lm) return; if (a >= 0 && i - a > 1 && f.vt - F[a].vt < .2) for (let j = a + 1; j < i; j++) { const u = (F[j].vt - F[a].vt) / (f.vt - F[a].vt); F[j].lm = F[a].lm.map((p, n) => ({x: p.x + (f.lm[n].x - p.x) * u, y: p.y + (f.lm[n].y - p.y) * u, v: Math.min(p.v, f.lm[n].v)})); } a = i; }); }
 async function track() {
   clearTimeout(tmr); guessNo++; const s = lastSetup = {...setup}, a = tOf('t0'), b = tOf('t1'), k = cv.width / wc.width; stopRun = false; busy = true; setup = null; res = null; mode('busy'); $('prog').value = 0;
-  const job = {W: cv.width, H: cv.height, plateR: s.r, frames: [], start: a, end: b}, back = () => { raw = null; busy = false; setup = s; mode('setup'); };
+  const job = {W: cv.width, H: cv.height, plateR: s.twin ? (s.r + s.twin.r) / 2 : s.r, k: s.src === 'hands' ? 1 : s.k, by: s.src === 'hands' ? 'height' : 'plate', frames: [], start: a, end: b}, back = () => { raw = null; busy = false; setup = s; mode('setup'); };
   let bodyOk = true;
   try {
     say('Loading the body model…'); 
-    try { await getModel(f => { $('prog').value = f; say(`Loading the body model, ${Math.round(f * 100)}%`); }); } catch (e) { console.warn(e); bodyOk = false; if (S.src === 'hands') throw Error('The body model didn’t load, and following the hands needs it. Check the connection, or follow the circled plate.'); }
+    try { await getModel(f => { $('prog').value = f; say(`Loading the body model, ${Math.round(f * 100)}%`); }); } catch (e) { console.warn(e); bodyOk = false; if (s.src === 'hands') throw Error('The body model didn’t load, and following the hands needs it. Check the connection, or choose Near plate.'); }
     const lifter = found?.lifter, R = region(a, b, s), rc = document.createElement('canvas'), rs = Math.min(1, 720 / Math.max(R.w, R.h)), rg = rc.getContext('2d'); rc.width = Math.round(R.w * rs); rc.height = Math.round(R.h * rs);
     let people = found?.others.length ? 3 : 1, lostFor = 0; if (bodyOk) await landmarker.setOptions({runningMode: 'VIDEO', numPoses: people});
-    raw = job; await seek(a); let tr = null, cam = S.steady ? new CameraTracker() : null, last = -1, body = null; const N = Math.max(1, Math.floor((b - a) * S.fps)), w0 = performance.now();
+    raw = job; await seek(a); let tr = null, tr2 = null, off = [0, 0], cam = S.steady ? new CameraTracker() : null, last = -1, body = null; const N = Math.max(1, Math.floor((b - a) * S.fps)), w0 = performance.now();
     let i = -1;
     for await (const shot of framesOf(a, b, S.fps)) {
       i++; if (stopRun) { back(); await atStart(); say('Stopped.'); return; }
       const t = shot.t; if (t <= last + 1e-4) continue; shot.draw(wg, wc.width, wc.height); const gr = Gray.from(wg.getImageData(0, 0, wc.width, wc.height));
       const steps = last < 0 ? 1 : Math.min(4, (t - last) * S.fps);
       last = t; const f = {vt: t, bar: null, lm: null};
-      if (!tr) tr = new PlateTracker(gr, s.x / k, s.y / k, s.r / k);
-      if (S.src === 'plate') { const p = tr.step(gr, steps); f.bar = {x: p.x * k, y: p.y * k, c: p.c}; }
-      if (cam) { const q = f.bar || {x: s.x, y: s.y}, c = cam.step(gr, {x: q.x / k, y: q.y / k, r: s.r / k}); f.cam = {x: c.x * k, y: c.y * k}; }
-      if (bodyOk && (i % Math.max(1, Math.round(S.fps / 15)) === 0 || S.src === 'hands')) {
+      if (!tr) { tr = new PlateTracker(gr, s.x / k, s.y / k, s.r / k, s.k); if (s.twin) tr2 = new PlateTracker(gr, s.twin.x / k, s.twin.y / k, s.twin.r / k, s.twin.k); }
+      if (s.src !== 'hands') {
+        const p = tr.step(gr, steps), q = tr2?.step(gr, steps); f.bar = {x: p.x * k, y: p.y * k, c: p.c};
+        if (q) { // both ends in view: measure the middle of the bar, and carry on with one end if the other is hidden
+          if (p.c && q.c) { off = [(q.x - p.x) / 2, (q.y - p.y) / 2]; f.ends = [{x: p.x * k, y: p.y * k, r: s.r, k: s.k}, {x: q.x * k, y: q.y * k, r: s.twin.r, k: s.twin.k}]; if (p.x > q.x) f.ends.reverse(); }
+          const [z, d] = p.c ? [p, 1] : [q, -1]; f.bar = {x: (z.x + d * off[0]) * k, y: (z.y + d * off[1]) * k, c: p.c && q.c ? Math.min(p.c, q.c) : z.c};
+        }
+      }
+      if (cam) { const q = f.bar || {x: s.x, y: s.y}, c = cam.step(gr, {x: s.twin ? tr.x : q.x / k, y: s.twin ? tr.y : q.y / k, r: s.r / k}); f.cam = {x: c.x * k, y: c.y * k}; }
+      if (bodyOk && (i % Math.max(1, Math.round(S.fps / 15)) === 0 || s.src === 'hands')) {
         rg.setTransform(rs, 0, 0, rs, -R.x * rs, -R.y * rs); shot.draw(rg, cv.width, cv.height); const all = bodies(rc, R);
-        f.lm = pickLifter(all, {L: found?.L, prev: body && t - body.t < .4 ? body.lm : null, plan: lifter && expect(lifter, t), bar: f.bar?.c ? f.bar : null, r: s.r});
+        f.lm = pickLifter(all, {L: found?.L, prev: body && t - body.t < .4 ? body.lm : null, plan: lifter && expect(lifter, t), bar: f.bar?.c && !s.twin ? f.bar : null, r: s.r});
         if (f.lm) { body = {t, lm: f.lm}; lostFor = 0; } else if (++lostFor === 6 && people < 3) { people = 3; await landmarker.setOptions({numPoses: 3}); }
       }
-      if (S.src === 'hands' && f.lm) { const q = [15, 16].map(j => f.lm[j]).filter(p => p.v > .3); if (q.length) f.bar = {x: q.reduce((z, p) => z + p.x, 0) / q.length, y: q.reduce((z, p) => z + p.y, 0) / q.length, c: 1}; }
+      if (s.src === 'hands' && f.lm) { const q = [15, 16].map(j => f.lm[j]).filter(p => p.v > .3); if (q.length) f.bar = {x: q.reduce((z, p) => z + p.x, 0) / q.length, y: q.reduce((z, p) => z + p.y, 0) / q.length, c: 1}; }
       job.frames.push(f);
-      if (i % 3 === 0) { vt = t; shot.draw(g, cv.width, cv.height); overlay(t); if (f.bar) { g.strokeStyle = f.bar.c ? '#ffd23e' : '#ff5f69'; g.lineWidth = 3; g.beginPath(); g.arc(f.bar.x, f.bar.y, s.r, 0, 7); g.stroke(); }
+      if (i % 3 === 0) { vt = t; shot.draw(g, cv.width, cv.height); overlay(t); if (f.bar) { g.strokeStyle = f.bar.c ? '#ffd23e' : '#ff5f69'; g.lineWidth = 3; g.beginPath(); for (const e of f.ends || [{...f.bar, r: s.src === 'hands' ? 14 : s.r, k: s.src === 'hands' || s.twin ? 1 : s.k}]) { g.moveTo(e.x + e.r * e.k, e.y); g.ellipse(e.x, e.y, e.r * e.k, e.r, 0, 0, 7); } g.stroke(); }
         $('prog').value = i / N; const left = (performance.now() - w0) / (i + 1) * (N - i) / 1000; say(i < 15 ? 'Tracking the bar and body…' : `Tracking the bar and body, about ${left < 60 ? Math.ceil(left) + ' s' : Math.ceil(left / 60) + ' min'} left. Keep this tab open.`); await new Promise(r => setTimeout(r)); }
     }
-    await seek(last); fillBodies(job.frames); busy = false; rep = 0; pair = null; saved = false; recompute();
+    await seek(last); fillBodies(job.frames); busy = false; rep = 0; pair = null; recompute();
     if (res.error) { const m = res.error; back(); await atStart(); say(m, true); return; }
     mode('results'); say(bodyOk ? `Done: ${NAME[S.lift].toLowerCase()}, ${plural(res.reps.length, 'rep')} at ${S.load} ${S.unit}. Change the weight below if that isn’t right.` : 'Done, but the body model didn’t load, so there is no body position analysis.', !bodyOk);
-    await pick(0, false);
+    await pick(0, false); await autosave();
   } catch (e) { console.error(e); back(); await atStart(); say(e.message || 'Tracking stopped with an error.', true); }
 }
 
 // ---------- results ----------
-const tip = $('tip'); const showTip = (e, t) => { tip.textContent = t; tip.hidden = false; const w = tip.offsetWidth, h = tip.offsetHeight; tip.style.left = Math.min(innerWidth - w - 8, Math.max(8, e.clientX + 14)) + 'px'; tip.style.top = Math.max(8, e.clientY - h - 12) + 'px'; }; const hideTip = () => { tip.hidden = true; };
 const inKg = v => S.unit === 'kg' ? v : v * KG, round = v => { const q = S.unit === 'kg' ? 2.5 : 5; return Math.round(v / q) * q; }, wt = v => round(v) + ' ' + S.unit;
-const opts = () => { const c = calibrate(sets, S.lift); return {lift: S.lift, load: S.load, slow: S.slow, plateM: S.plateMm / 1000, v1: c?.v1, perRep: c?.perRep, rpe: parseFloat($('myRpe').value) || null, cal: c, one: (profile(sets, S.lift, c?.v1 ?? LIFTS[S.lift].v1)?.one ?? 0) / (S.unit === 'kg' ? 1 : KG), paused: S.paused, count: S.count}; };
+const opts = () => { const past = sets.filter(q => q.id !== cur), c = calibrate(past, S.lift); return {lift: S.lift, load: S.load, slow: S.slow, plateM: S.plateMm / 1000, v1: c?.v1, perRep: c?.perRep, rpe: parseFloat($('myRpe').value) || null, cal: c, one: (profile(past, S.lift, c?.v1 ?? LIFTS[S.lift].v1)?.one ?? 0) / (S.unit === 'kg' ? 1 : KG), paused: S.paused, count: S.count, heightM: S.height / 100, scaleBy: raw?.scaleBy || 'plate'}; };
 function recompute() {
   if (!raw || setup || busy) return; res = analyze(raw, opts());
   if (res.error) { say(res.error, true); $('results').hidden = pc.hidden = $('export').hidden = true; paint(); return; }
@@ -415,14 +438,15 @@ async function pick(i, replay = true) { rep = i; const r = res.reps[i], a = vtOf
 const jump = i => { go(vtOf(i)); cv.scrollIntoView({block: 'nearest', behavior: matchMedia('(prefers-reduced-motion:reduce)').matches ? 'auto' : 'smooth'}); };
 $('tabs').onclick = e => { const v = e.target.dataset.v; if (v) { tab = v; render(); paint(); } };
 
-const easy = M => M.rough && !$('myRpe').value, plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const easy = M => M.rough && !$('myRpe').value;
 function render() {
   const R = res.reps, o = opts(), r = R[rep];
-  for (const b of $('tabs').children) b.setAttribute('aria-selected', b.dataset.v === tab); for (const p of document.querySelectorAll('.pane')) p.hidden = p.dataset.p !== tab;
+  for (const b of $('tabs').children) b.setAttribute('aria-selected', b.dataset.v === tab); for (const p of document.querySelectorAll('[data-p]')) p.hidden = p.dataset.p !== tab;
   const w = [...res.warn]; if (!res.pose) w.push('The lifter’s body wasn’t found, so only the bar is measured. Press Fix the tracking, choose Lifter and tap them.');
   if (res.pose?.skew) w.push(`At this scale the lifter would be about ${fmt(res.pose.height, 1)} m tall. Either the circle or plate diameter is off, which would make every speed wrong, or the phone is very close to the plate. Bar-to-foot distance is left out.`);
-  $('warn').className = w.length ? 'warn' : ''; $('warn').replaceChildren(...w.map(t => el('p', {text: t})));
-  ({score: scoreTab, reps: repsTab, compare: compareTab, maxes: maxTab, log: () => logView(o)})[tab](R, r, o);
+  const byHeight = raw.by === 'height' || raw.scaleBy === 'height';
+  $('warn').className = w.length ? 'warn' : ''; $('warn').replaceChildren(...w.map(t => el('p', {text: t})), ...(res.pose?.skew || raw.scaleBy === 'height' ? [el('button', {text: raw.scaleBy === 'height' ? 'Scale from the plate' : 'Scale from my height instead', onclick: () => { raw.scaleBy = raw.scaleBy === 'height' ? null : 'height'; recompute(); saveSoon(); }})] : []), ...(byHeight ? [el('label', {class: 'f'}, 'Your height, cm', el('input', {type: 'number', id: 'heightNow', inputmode: 'numeric', min: 120, max: 230, value: S.height, onchange: e => { const v = +e.target.value; if (v >= 120 && v <= 230) { S.height = v; $('height').value = v; changed(); } }}))] : []));
+  ({score: scoreTab, reps: repsTab, compare: compareTab, maxes: maxTab, details})[tab](R, r, o);
 }
 function scoreTab(R, r) {
   const graded = R.filter(q => q.score != null), names = R[0].checks.filter(c => c.state !== 'info').map(c => c.name);
@@ -438,18 +462,19 @@ function scoreTab(R, r) {
 }
 const WORD = {good: 'pass', close: 'borderline', fix: 'needs work'}, mark = s => el('span', {class: 'mk ' + s, 'aria-hidden': 'true', text: {good: '✓', close: '~', fix: '✕'}[s]});
 // Top, halfway and bottom of the chosen rep, cropped to the lifter.
-let stillKey = '', stillNo = 0;
+let stillKey = '', stillNo = 0, stillTmr, stilling = false; // stilling: the video is showing another moment for a while
 async function stills() {
   const key = rep + S.lift + raw.start; if (key === stillKey || busy || setup || playing || exporting) return; stillKey = key; const no = ++stillNo, r = res.reps[rep], dead = S.lift === 'deadlift', a = r.d0 ?? r.s;
   const pts = (dead ? [['Floor', r.s], ['Halfway', indexAt(res, r, 1.5)], ['Top', r.e]] : [['Top', a], ['Halfway', indexAt(res, r, .5)], ['Bottom', r.iLow]]), figs = pts.map(([n]) => { const c = el('canvas', {width: 300, height: 400}); return {c, f: el('figure', {}, c, el('figcaption', {text: n}))}; });
   $('stills').replaceChildren(...figs.map(q => q.f));
   const xs = [], ys = []; for (let i = a; i <= r.e; i += 4) { const f = raw.frames[near(vtOf(i))]; if (f.lm) for (const p of f.lm) if (p.v > .35) { xs.push(p.x); ys.push(p.y); } if (f.bar) { xs.push(f.bar.x - raw.plateR, f.bar.x + raw.plateR); ys.push(f.bar.y - raw.plateR, f.bar.y + raw.plateR); } }
   let x0 = Math.max(0, Math.min(...xs) - 20), x1 = Math.min(cv.width, Math.max(...xs) + 20), y0 = Math.max(0, Math.min(...ys) - 20), y1 = Math.min(cv.height, Math.max(...ys) + 20); const w = Math.max(x1 - x0, (y1 - y0) * .75), h = w / .75, X = (x0 + x1 - w) / 2, Y = (y0 + y1 - h) / 2, back = vt, full = el('canvas', {width: cv.width, height: cv.height}), fg = full.getContext('2d');
-  for (const [k, [, i]] of pts.entries()) { const t = vtOf(i); if (!raw.sample) await seek(t); if (no !== stillNo || playing || busy || setup || !raw || exporting) { stillKey = ''; return; } onto(fg, () => { backdrop(); overlay(t); }); const c = figs[k].c.getContext('2d'); c.fillStyle = '#100f15'; c.fillRect(0, 0, 300, 400); c.drawImage(full, X, Y, w, h, 0, 0, 300, 400); }
-  if (!raw.sample) { await seek(back); if (!playing && raw && !setup && !busy) paint(); }
+  stilling = !raw.sample && !raw.bare;
+  for (const [k, [, i]] of pts.entries()) { const t = vtOf(i); if (!raw.sample) await seek(t); if (no !== stillNo || playing || busy || setup || !raw || exporting) { if (no === stillNo) { stillKey = ''; stilling = false; } return; } onto(fg, () => { backdrop(); overlay(t); }); const c = figs[k].c.getContext('2d'); c.fillStyle = '#100f15'; c.fillRect(0, 0, 300, 400); c.drawImage(full, X, Y, w, h, 0, 0, 300, 400); }
+  if (!raw.sample) { await seek(back); if (no !== stillNo) return; stilling = false; if (!playing && raw && !setup && !busy) paint(); }
 }
 function repsTab(R) {
-  const P = res.pose?.view === 'front' ? null : res.pose, J = S.lift === 'bench' ? 'elbow' : 'knee', Jn = J[0].toUpperCase() + J.slice(1), low = R[0], last = R.at(-1), drop = Math.round((1 - last.mcv / low.mcv) * 100), sec = v => v == null ? '–' : fmt(v, 1) + ' s';
+  const P = res.pose?.across ? null : res.pose, J = S.lift === 'bench' ? 'elbow' : 'knee', Jn = J[0].toUpperCase() + J.slice(1), low = R[0], last = R.at(-1), drop = Math.round((1 - last.mcv / low.mcv) * 100), sec = v => v == null ? '–' : fmt(v, 1) + ' s';
   $('slow-head').textContent = R.length < 2 ? `${fmt(last.mcv)} m/s on the way up` : drop >= 5 ? `You slowed down ${drop}% by the last rep` : drop <= -5 ? `You sped up ${-drop}% by the last rep` : 'Your speed held steady';
   const cols = [['Speed', q => fmt(q.mcv) + ' m/s'], ['Peak', q => fmt(q.pcv) + ' m/s'], ['Reps left', q => q.rir > 5 ? '5+' : Math.round(q.rir)], ...(S.lift === 'deadlift' ? [] : [['Down', q => sec(q.tDown)]]), ...(S.paused ? [['Pause', q => sec(heldFor(q, S.lift))]] : []), ['Up', q => sec(q.tUp)], ['Travel', q => Math.round(q.rom * 100) + ' cm'], ...(P ? [[Jn, q => Math.round(P[J][S.lift === 'deadlift' ? q.s : q.iLow]) + '°'], ...(S.lift === 'bench' ? [] : [['Back lean', q => Math.round(P.lean[S.lift === 'deadlift' ? q.s : q.iLow]) + '°']])] : [])];
   $('reps').replaceChildren(el('thead', {}, el('tr', {}, ...['Rep', ...cols.map(c => c[0])].map(h => el('th', {text: h})))), el('tbody', {}, ...R.map((q, i) => el('tr', {'aria-selected': i === rep}, el('td', {}, el('button', {text: '▶ ' + q.n, 'aria-label': 'Replay rep ' + q.n, onclick: () => { pick(i); cv.scrollIntoView({block: 'nearest'}); }})), ...cols.map(c => el('td', {text: c[1](q)}))))));
@@ -457,7 +482,7 @@ function repsTab(R) {
   if (P) timeChart('angles', [{name: J, v: P[J], c: 'var(--up)'}], {min: 30, max: 190, deg: true, dots: R.map(q => S.lift === 'deadlift' ? q.s : q.iLow)});
 }
 function compareTab(R) {
-  const P = res.pose, box = $('cmp'); if (!pair || !P || P.view === 'front') { $('cmpHead').textContent = 'Compare two reps'; box.replaceChildren(el('p', {class: 'note', text: !pair ? 'This needs a set with at least two reps.' : 'This needs a side view with the lifter’s body in the shot.'})); return; }
+  const P = res.pose, box = $('cmp'); if (!pair || !P || P.across) { $('cmpHead').textContent = 'Compare two reps'; box.replaceChildren(el('p', {class: 'note', text: !pair ? 'This needs a set with at least two reps.' : 'This needs a side view with the lifter’s body in the shot.'})); return; }
   const [a, b] = pair.map(k => R[k]), G = biggestGap(res, a, b, S.lift), J = S.lift === 'bench' ? 'elbow' : 'knee', sel = (k, id) => { const s = el('select', {id}, ...R.map((q, i) => el('option', {value: i, text: `Rep ${q.n}${q.score == null ? '' : ', score ' + q.score}`}))); s.value = pair[k]; s.onchange = () => { pair[k] = +s.value; if (pair[0] === pair[1]) pair[1 - k] = pair[k] ? 0 : 1; render(); paint(); }; return s; };
   const part = {hip: 'Hips', knee: 'Knees', shoulder: 'Shoulders', elbow: 'Elbow', wrist: 'Hands'}, c = G && Math.round(G.d * 100), when = G && (G.u < .97 ? `${Math.round(G.u * 100)}% of the way down` : G.u > 1.03 ? `${Math.round((G.u - 1) * 100)}% of the way up` : S.lift === 'deadlift' ? 'off the floor' : 'at the bottom');
   const dir = G && [Math.abs(G.dy) > .01 ? `${Math.round(Math.abs(G.dy) * 100)} cm ${G.dy > 0 ? 'higher' : 'lower'}` : '', Math.abs(G.dx) > .01 ? `${Math.round(Math.abs(G.dx) * 100)} cm further ${G.dx > 0 ? (S.lift === 'bench' ? 'toward the head' : 'forward') : (S.lift === 'bench' ? 'toward the feet' : 'back')}` : ''].filter(Boolean).join(' and ');
@@ -471,12 +496,11 @@ function maxTab(R, r, o) {
   const lo = Math.max(0, Math.round(last.rir - last.sd)), hi = Math.round(last.rir + last.sd), left = o.rpe ? rir : Math.round(last.rir), v1 = o.v1 ?? LIFTS[S.lift].v1;
   $('effort').textContent = `${S.load} ${S.unit} for ${R.length}, ` + (left > 5 ? 'more than five left' : left < .5 ? 'nothing left' : `about ${left} left`);
   $('nums').replaceChildren(fig('Estimated 1RM', String(round(M.one)), S.unit, easy(M) ? `likely ${round(M.low)} or more` : `likely ${round(M.low)} to ${round(M.high)}`), fig('Reps in reserve', left > 5 ? '5+' : String(left), '', o.rpe ? `speed suggests ${Math.round(last.rir)}` : `likely ${lo} to ${hi}, RPE ${low ? '5 or less' : rpe}`));
-  $('why').replaceChildren(el('p', {class: 'note', text: `Your last rep moved at ${fmt(last.mcv)} m/s. ${o.cal ? 'From your logged sets, your' : 'A powerlifter’s'} true max usually moves at about ${fmt(v1)} m/s. Each clue below is weighed by how well it tends to predict.`}), ...last.clues.map(c => el('p', {}, el('strong', {text: c.rir > 5 ? '5+ left' : `${Math.round(c.rir)} left`}), ` from ${c.name}`)));
+  $('why').replaceChildren(el('p', {class: 'note', text: `Your last rep moved at ${fmt(last.mcv)} m/s. ${o.cal ? 'From your own sets, your' : 'A powerlifter’s'} true max usually moves at about ${fmt(v1)} m/s. Each clue below is weighed by how well it tends to predict.`}), ...last.clues.map(c => el('p', {}, el('strong', {text: c.rir > 5 ? '5+ left' : `${Math.round(c.rir)} left`}), ` from ${c.name}`)));
   if (M.rough && !o.rpe) $('nums').append(el('p', {class: 'note', style: 'grid-column:1/-1', text: 'This set was well short of failure, so these are rough. A set taken to three reps in reserve or fewer gives a better estimate.'}));
   maxRows(M);
 }
 const win = () => { const R = res.reps; return [Math.max(0, Math.min(...R.map(q => q.d0 ?? q.s)) - Math.round(res.fs * .6)), Math.min(res.n - 1, R.at(-1).e + Math.round(res.fs * .6))]; };
-const nice = (a, b, n) => { const raw = (b - a) / n, p = 10 ** Math.floor(Math.log10(raw)), s = [1, 2, 5, 10].map(k => k * p).find(k => k >= raw), out = []; for (let v = Math.ceil(a / s) * s; v <= b + 1e-9; v += s) out.push(Math.round(v * 1e6) / 1e6); return out; };
 function timeChart(id, series, o) {
   const s = $(id), W = s.clientWidth || 600, H = +s.getAttribute('height'), l = 42, r = 8, t = 12, b = 26, [i0, i1] = win(); s.replaceChildren();
   const X = i => l + (i - i0) / (i1 - i0) * (W - l - r), Y = v => t + (o.max - v) / (o.max - o.min) * (H - t - b);
@@ -493,6 +517,7 @@ function timeChart(id, series, o) {
 }
 function speedChart() { const [a, b] = win(); let lo = 0, hi = 0; for (let i = a; i <= b; i++) { lo = Math.min(lo, res.v[i]); hi = Math.max(hi, res.v[i]); } timeChart('speed', [{name: 'bar speed, up is positive', v: res.v, c: 'var(--up)'}], {min: lo * 1.08, max: hi * 1.18}); }
 function pathChart() {
+  const fb = res.pose?.across ? ['to one side', 'to one side'] : S.lift === 'bench' ? ['toward the head', 'toward the feet'] : ['forward', 'back'];
   const s = $('path'), W = s.clientWidth || 500, H = 340, R = res.reps, n = R.length, show = R.slice(Math.max(0, Math.min(rep - 2, n - Math.floor(W / 78)))).slice(0, Math.max(1, Math.floor(W / 78))), cw = W / show.length; s.replaceChildren();
   const rom = Math.max(...R.map(q => q.rom)), dir = res.pose?.face || 1; let wide = 0;
   for (const q of show) for (let i = q.d0 ?? q.s; i <= q.e; i++) wide = Math.max(wide, Math.abs(res.x[i] - res.x[q.s]));
@@ -505,10 +530,10 @@ function pathChart() {
     if (q.stick) { const [a, b] = P(q.stick.i).split(' '); sv(s, 'circle', {cx: a, cy: b, r: 5, fill: 'var(--ink)', stroke: 'var(--bg)', 'stroke-width': 2}); }
     sv(s, 'text', {x: cx, y: H - 16, 'text-anchor': 'middle'}, (cw > 70 ? 'Rep ' : '') + q.n);
     const h = sv(s, 'rect', {x: cx - cw / 2, y: 0, width: cw, height: H, fill: 'transparent', class: 'hit'}); h.onclick = () => pick(q.n - 1, false);
-    h.addEventListener('pointermove', e => showTip(e, `Rep ${q.n}\n${fmt(q.xRange * 100, 1)} cm side-to-side range\nfinishes ${fmt(Math.abs(q.xNet) * 100, 1)} cm ${q.xNet * 1 >= 0 ? 'forward' : 'back'}` + (q.stick ? `\nslowest at ${Math.round(q.stick.height * 100)}% of the way up, ${fmt(q.stick.v)} m/s` : ''))); h.addEventListener('pointerleave', hideTip);
+    h.addEventListener('pointermove', e => showTip(e, `Rep ${q.n}\n${fmt(q.xRange * 100, 1)} cm side-to-side range\nfinishes ${fmt(Math.abs(q.xNet) * 100, 1)} cm ${fb[q.xNet >= 0 ? 0 : 1]}` + (q.stick ? `\nslowest at ${Math.round(q.stick.height * 100)}% of the way up, ${fmt(q.stick.v)} m/s` : ''))); h.addEventListener('pointerleave', hideTip);
   }
-  const q = R[rep], fb = S.lift === 'bench' ? ['toward the head', 'toward the feet'] : ['forward', 'back'];
-  $('pathNote').textContent = `Rep ${q.n}: the bar moves within ${fmt(q.xRange * 100, 1)} cm front to back and finishes ${fmt(Math.abs(q.xNet) * 100, 1)} cm ${q.xNet >= 0 ? fb[0] : fb[1]} of where the drive began.` + (q.stick ? ` The dot marks the sticking point, ${Math.round(q.stick.height * 100)}% of the way up at ${fmt(q.stick.v)} m/s.` : ' No clear sticking point.') + (show.length < n ? ` Showing ${show.length} of ${n} reps.` : '');
+  const q = R[rep];
+  $('pathNote').textContent = `Rep ${q.n}: the bar moves within ${fmt(q.xRange * 100, 1)} cm ${res.pose?.across ? 'side to side' : 'front to back'} and finishes ${fmt(Math.abs(q.xNet) * 100, 1)} cm ${q.xNet >= 0 ? fb[0] : fb[1]} of where the drive began.` + (q.stick ? ` The dot marks the sticking point, ${Math.round(q.stick.height * 100)}% of the way up at ${fmt(q.stick.v)} m/s.` : ' No clear sticking point.') + (show.length < n ? ` Showing ${show.length} of ${n} reps.` : '');
 }
 function pauseRows(R) {
   const T = S.count, held = R.map(q => heldFor(q, S.lift)), max = Math.max(T * 1.3, ...held), hit = held.filter(h => h >= T - .15).length, where = {squat: 'at the bottom', bench: 'on the chest', deadlift: 'partway up'}[S.lift];
@@ -524,27 +549,100 @@ function maxRows(M) {
 }
 $('target').oninput = () => maxRows(res.maxes);
 
-// ---------- log ----------
-let col = null, localOnly = true;
-const sortSets = a => a.sort((p, q) => q.at < p.at ? -1 : 1);
-const storeLocal = () => { try { localStorage.setItem('lift-log', JSON.stringify(sets)); } catch {} };
-try { sets = JSON.parse(localStorage.getItem('lift-log') || '[]'); } catch {}
-const put = s => col ? col.doc(s.id).set(s) : Promise.resolve(storeLocal()), drop = s => col ? col.doc(s.id).delete() : Promise.resolve(storeLocal());
-$('save').onclick = async () => {
-  if (isSample || saved || !res?.reps?.length) return; const b = $('save'); b.disabled = true; const o = opts();
-  const s = {id: 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), at: new Date().toISOString(), lift: S.lift, kg: +inKg(S.load).toFixed(2), reps: res.reps.length, lastV: +res.last.mcv.toFixed(3), bestV: +res.best.toFixed(3), rpe: res.last.rpe, myRpe: o.rpe, oneKg: +inKg(res.maxes.one).toFixed(1), pauses: res.reps.map(q => q.pause == null ? null : +q.pause.toFixed(2))};
-  sets = sortSets([...sets, s]); try { await put(s); saved = true; } catch { sets = sets.filter(q => q.id !== s.id); say('The set was not saved. Try again.', true); } recompute();
-};
-let removed = null; const remove = async s => { sets = sets.filter(q => q.id !== s.id); try { await drop(s); removed = s; $('undo').hidden = false; } catch { sets = sortSets([...sets, s]); say('The set was not removed. Try again.', true); } recompute(); };
-$('undoBtn').onclick = async () => { const s = removed; if (!s) return; $('undo').hidden = true; removed = null; sets = sortSets([...sets, s]); try { await put(s); } catch { sets = sets.filter(q => q.id !== s.id); say('The set could not be put back.', true); } recompute(); };
-function logView(o) {
-  const b = $('save'), v1 = o.v1 ?? LIFTS[S.lift].v1, p = profile(sets, S.lift, v1), mine = sets.filter(s => s.lift === S.lift), w = kg => (Math.round((S.unit === 'kg' ? kg : kg / KG) * 2) / 2) + ' ' + S.unit;
-  b.disabled = isSample || saved; b.textContent = saved ? 'Saved' : 'Save this set';
-  const cals = mine.filter(s => s.myRpe >= 6).length;
-  $('logNote').textContent = isSample && !sets.length ? 'Sets from your own videos are saved here. Each one you save with your own reps left teaches the estimates your speeds.' : o.cal ? `Learned from ${plural(cals, 'set')}: about ${fmt(o.cal.v1)} m/s at your max and ${fmt(o.cal.perRep, 3)} m/s more for each rep left. Hard sets teach it most.` : 'On the Maxes tab, say how many more reps you had before saving. The estimates learn your speeds from that.';
-  $('profile').replaceChildren(p ? el('p', {style: 'margin-bottom:14px', text: `Load and speed across ${p.n} ${LIFTS[S.lift].name.toLowerCase()} sets point to a 1RM of ${w(p.one)}.`}) : '');
-  $('log').replaceChildren(...(mine.length ? [el('thead', {}, el('tr', {}, ...['Date', 'Set', 'Last rep', 'RPE', '1RM', ''].map(t => el('th', {text: t})))), el('tbody', {}, ...mine.slice(0, 40).map(s => el('tr', {}, ...[new Date(s.at).toLocaleDateString(undefined, {day: 'numeric', month: 'short'}), `${w(s.kg)} × ${s.reps}`, fmt(s.lastV) + ' m/s', s.myRpe ? s.myRpe + ' (yours)' : s.rpe, w(s.oneKg)].map(t => el('td', {text: t})), el('td', {}, el('button', {text: 'Remove', onclick: () => remove(s)})))))] : []));
+// ---------- history ----------
+let store = null, note = {loading: true, text: ''}, saveTmr = null, openNo = 0, learned = '', copying = false, saving = Promise.resolve(); const pend = new Map();
+const byDate = a => a.sort((p, q) => q.at < p.at ? -1 : 1), rec = () => sets.find(q => q.id === cur), newId = () => 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+// What the estimates learn from, leaving out the set on screen. They are only worked out again when it changes.
+const lessons = () => JSON.stringify(sets.filter(q => q.id !== cur).map(q => [q.id, q.lift, q.kg, q.lastV, q.bestV, q.myRpe]));
+function gotSets(list) {
+  const all = new Map(list.map(s => [s.id, s])); for (const [id, s] of pend) s ? all.set(id, s) : all.delete(id); sets = byDate([...all.values()]); const l = lessons(); if (l !== learned) { learned = l; if (!playing) recompute(); } drawView();
 }
+// Saves one lift's summary, in order, and shows it straight away. null means remove.
+function write(s, gone) {
+  pend.set(s.id, gone ? null : s); gotSets(sets); const mine = pend.get(s.id);
+  return saving = saving.then(async () => { await ready; if (!gone && pend.get(s.id) !== mine) return true; try { await (gone ? store.drop(s) : store.put(s)); return true; } catch (e) { console.warn(e); if (gone) sets = byDate([...sets.filter(q => q.id !== s.id), s]); toast(why(e, gone ? 'The lift was not deleted.' : 'This lift was not saved.')); return false; } finally { if (pend.get(s.id) === mine) pend.delete(s.id); } });
+}
+const why = (e, t) => t + (e?.code === 'quota_exceeded' || e?.name === 'QuotaExceededError' ? ' Your storage is full. Delete some saved videos or old lifts.' : ' Check your connection and try again.');
+let toastTmr; function toast(text, label, fn) { clearTimeout(toastTmr); $('toast').hidden = false; $('toast').replaceChildren(el('span', {text}), ...(label ? [el('button', {text: label, onclick: () => { $('toast').hidden = true; fn(); }})] : [])); toastTmr = setTimeout(() => { $('toast').hidden = true; }, label ? 9000 : 6000); }
+function record() {
+  const o = opts(), R = res.reps, graded = R.filter(q => q.score != null), last = res.last;
+  return {...rec(), id: cur, lift: S.lift, kg: +inKg(S.load).toFixed(2), unit: S.unit, reps: R.length, lastV: +last.mcv.toFixed(3), bestV: +res.best.toFixed(3), v: R.map(q => +q.mcv.toFixed(3)), rpe: last.rpe, rir: +last.rir.toFixed(2), myRpe: o.rpe, oneKg: +inKg(res.maxes.one).toFixed(1), pauses: R.map(q => q.pause == null ? null : +q.pause.toFixed(2)),
+    score: graded.length ? Math.round(graded.reduce((s, q) => s + q.score, 0) / graded.length) : null, view: res.pose?.view || null, scaleBy: raw.scaleBy || null, set: Object.fromEntries(['barW', 'collars', 'plateMm', 'slow', 'paused', 'count', 'height'].map(k => [k, S[k]]))};
+}
+const flush = () => { if (!saveTmr) return; clearTimeout(saveTmr); saveTmr = null; if (cur && rec() && res?.reps?.length) write(record()); };
+const saveSoon = () => { if (!cur || !rec() || !res?.reps?.length) return; clearTimeout(saveTmr); saveTmr = setTimeout(flush, 700); };
+addEventListener('pagehide', () => flush());
+// A small picture of the lifter at the bottom of the first rep.
+function thumb() {
+  const f = frameAt(vt), P = [...(f.lm || []).filter(p => p.v > .4), ...(f.bar ? [-1, 1].map(d => ({x: f.bar.x + d * raw.plateR, y: f.bar.y + d * raw.plateR})) : [])]; if (!P.length) return null; const xs = P.map(p => p.x), ys = P.map(p => p.y), w = Math.min(cv.width, cv.height, 1.15 * Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)));
+  const at = (a, n) => Math.min(n - w, Math.max(0, (Math.min(...a) + Math.max(...a) - w) / 2)), c = el('canvas', {width: 128, height: 128}); c.getContext('2d').drawImage(vid, at(xs, cv.width) * vid.videoWidth / cv.width, at(ys, cv.height) * vid.videoHeight / cv.height, w * vid.videoWidth / cv.width, w * vid.videoHeight / cv.height, 0, 0, 128, 128); return c.toDataURL('image/jpeg', .7);
+}
+// Every analyzed set goes into the history by itself. Fixing the tracking updates the same entry.
+async function autosave() {
+  const no = openNo, mine = raw, had = rec(), filmed = clip?.lastModified, now = Date.now(); cur = had ? cur : newId(); let s = {...record(), at: had?.at || new Date(filmed > 9e11 && filmed < now ? filmed : now).toISOString(), parts: had?.parts || 0}; try { s.thumb = thumb(); } catch (e) { console.warn(e); }
+  if (!await write(s)) return; let parts = 0; try { parts = await store.putTrack(s, await pack(mine)); } catch (e) { console.warn(e); toast(why(e, 'The numbers were saved, but not the tracking.')); }
+  const q = sets.find(z => z.id === s.id); if (!q) return; await write({...q, parts}); if (no !== openNo) return; if (tab === 'details') render(); if (S.keepVid && !q.video) keepVideo();
+}
+// A smaller copy of the set's video, stored with the lift.
+async function keepVideo() {
+  const s = rec(); if (!s || !clip || old || copying || !store?.canKeep || exporting) return; copying = true; const id = cur, sayIt = t => { $('keepNote').textContent = t; }, from = Math.max(0, raw.start - .5), to = Math.min(vid.duration, raw.end + .5), k = Math.min(1, 960 / Math.max(vid.videoWidth, vid.videoHeight)), even = v => Math.round(v * k / 2) * 2; copyStop = new AbortController();
+  try {
+    const {makeVideo} = await import('./export.js'), v = await makeVideo({file: clip, width: even(vid.videoWidth), height: even(vid.videoHeight), from, to, quality: 'medium', signal: copyStop.signal, draw: (c, src) => src(c, even(vid.videoWidth), even(vid.videoHeight)), onProgress: p => sayIt(`Copying the video, ${Math.round(p * 100)}%. Keep this open.`)});
+    if (v.blob.size > 32e6) throw Object.assign(Error(), {code: 'too_large'}); sayIt('Saving the video…'); const video = await store.putVideo(v.blob), q = sets.find(z => z.id === id); if (!q) { await store.dropVideo({video}); return; } await write({...q, video, off: +from.toFixed(3), mb: +(v.blob.size / 1e6).toFixed(1)});
+  } catch (e) { if (!copyStop.signal.aborted) { console.warn(e); toast(e.code === 'too_large' ? 'This set is too long to keep its video. The limit is 32 MB.' : why(e, 'The video was not kept.')); } } finally { copying = false; if (cur === id && tab === 'details') details(); }
+}
+let copyStop = null;
+function details() {
+  const s = rec(); $('dNone').hidden = !!s; $('dBox').hidden = !s; if (!s) { $('dNone').textContent = isSample ? 'This is the sample, so it isn’t saved. Lifts from your own videos go into your history by themselves.' : 'This lift isn’t in your history.'; return; }
+  if (document.activeElement !== $('dDate')) $('dDate').value = dayOf(s.at); if (document.activeElement !== $('dNote')) $('dNote').value = s.note || ''; $('keepBox').hidden = !store?.canKeep || old && !s.video; $('keepVid').checked = S.keepVid; $('keepLbl').hidden = old; $('dropVid').hidden = !s.video;
+  if (!copying) $('keepNote').textContent = s.video ? `The video is kept with this lift${s.mb ? `, ${s.mb} MB` : ''}.` : store?.kind === 'account' ? 'Off, the video stays on this device and only the tracking is saved. On, a smaller copy of each set is uploaded to this page’s storage on claude.ai, where anyone you give access to this page could reach it.' : 'Off, only the tracking is saved. On, a smaller copy of each set is kept in this browser.';
+}
+const dayOf = at => { const n = new Date(at); return new Date(n - n.getTimezoneOffset() * 6e4).toISOString().slice(0, 10); }, onDay = (v, at) => { const [y, m, d] = v.split('-').map(Number), t = new Date(at); return new Date(y, m - 1, d, t.getHours(), t.getMinutes(), t.getSeconds()).toISOString(); };
+const amend = ch => { flush(); const s = rec(); if (s) write({...s, ...ch}); };
+$('dDate').onchange = e => { if (e.target.value) amend({at: onDay(e.target.value, rec().at)}); }; $('dNote').onchange = e => amend({note: e.target.value.trim()});
+$('keepVid').oninput = e => { S.keepVid = e.target.checked; keep(); if (S.keepVid && !rec()?.video) keepVideo(); else if (copying) copyStop.abort(); };
+$('dropVid').onclick = async () => { const s = rec(); if (!s?.video) return; try { await store.dropVideo(s); } catch (e) { return toast(why(e, 'The video was not deleted.')); } await write({...s, video: null, mb: null}); details(); toast('The video was deleted. The tracking is still saved.'); };
+// Deleting a lift can be undone for a few seconds. Its tracking and video go after that.
+async function remove(s) {
+  clearTimeout(saveTmr); saveTmr = null; if (!await write(s, true)) return; const t = setTimeout(() => store.purge(s), 9500); if (cur === s.id) { copyStop?.abort(); showSample(); } if (view === 'analyze') location.hash = 'history'; toast('Lift deleted.', 'Undo', () => { clearTimeout(t); write(s); });
+}
+$('dDel').onclick = () => remove(rec());
+// Opens a saved lift with its tracking, and its video when that was kept.
+async function openSet(id) {
+  const s = sets.find(q => q.id === id); if (!s) return void (note.loading ? 0 : (toast('That lift isn’t in your history.'), location.hash = 'history')); if (id === cur && raw) return show('analyze');
+  if (!s.parts) { location.hash = 'history'; return edit(s); } if (busy) { location.hash = 'history'; return toast('A video is being analyzed. Open this when it’s done, or stop it first.', 'Go to it', () => { location.hash = 'analyze'; }); }
+  flush(); const no = ++openNo; pause(); show('analyze'); say('Opening the lift…'); let r, film = null;
+  try { r = await unpack(await store.getTrack(s)); if (s.video) film = await store.getVideo(s).catch(() => null); } catch (e) { console.warn(e); if (no !== openNo) return; location.hash = 'history'; return toast(why(e, 'The tracking could not be opened.')); }
+  if (film) { const u = film.blob ? URL.createObjectURL(film.blob) : film.url; const ok = no === openNo && await new Promise(y => { vid.onloadeddata = () => y(true); vid.onerror = () => y(false); vid.src = u; vid.load(); setTimeout(y, 15000, false); }); if (!ok) film = null; else { if (url) URL.revokeObjectURL(url); url = film.blob ? u : null; } }
+  if (no !== openNo) return; guessNo++; setup = scan = found = null; isSample = false; old = true; cur = id; clip = film?.blob || null; off0 = film ? s.off || 0 : 0; raw = Object.assign(r, film ? {} : {bare: true}, s.scaleBy ? {scaleBy: s.scaleBy} : {}); learned = lessons();
+  const u = s.unit || 'kg'; Object.assign(S, DEF, s.set, {lift: s.lift, unit: u, load: Math.round((u === 'kg' ? s.kg : s.kg / KG) * 4) / 4}); $('myRpe').value = s.myRpe || ''; fitCanvas(raw.W, raw.H); showSettings(); mode('results'); $('export').hidden = false; rep = 0; pair = null; vt = raw.start; recompute(); if (res.error) return;
+  say(`${new Date(s.at).toLocaleDateString(undefined, {weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'})}${film ? '' : s.video ? '. The video couldn’t be loaded, so this shows the tracking.' : '. The video wasn’t kept, so this shows the tracking.'}`); await pick(0, false);
+}
+// Adding a set by hand, or changing one that has no tracking.
+let editing = null;
+function edit(s) {
+  editing = s || null; const d = $('addDlg'), u = S.unit, k = v => Math.round((u === 'kg' ? v : v / KG) * 4) / 4; $('addH').textContent = s ? `${NAME[s.lift]}, ${k(s.kg)} ${u} × ${s.reps}` : 'Add a set by hand'; $('aUnit').textContent = `Weight, ${u}`; $('aDate').value = dayOf(s?.at || Date.now()); $('aLift').value = s?.lift || S.lift; $('aKg').value = s ? k(s.kg) : ''; $('aReps').value = s?.reps || ''; $('aRpe').value = s?.myRpe || ''; $('aNote').value = s?.note || '';
+  $('aOld').textContent = s?.lastV ? `Last rep ${fmt(s.lastV)} m/s. Saved before tracking was kept with each lift, so there is no replay.` : ''; $('aDel').hidden = !s; $('aSave').textContent = s ? 'Save changes' : 'Add to history'; d.showModal();
+}
+$('aClose').onclick = () => $('addDlg').close(); $('aDel').onclick = () => { $('addDlg').close(); remove(editing); };
+$('aForm').onsubmit = e => {
+  e.preventDefault(); const v = +$('aKg').value, reps = Math.round(+$('aReps').value), my = +$('aRpe').value || null; if (!(v > 0 && reps > 0) || !$('aDate').value) return; const s = editing, kg = +inKg(v).toFixed(2), same = s && Math.abs(s.kg - kg) < .2 && s.reps === reps && (s.myRpe || null) === my, left = my ? 10 - my : s?.rpe ? 10 - s.rpe : null;
+  write({...s, id: s?.id || newId(), at: onDay($('aDate').value, s?.at || Date.now()), lift: $('aLift').value, kg: same ? s.kg : kg, unit: S.unit, reps, myRpe: my, note: $('aNote').value.trim(), oneKg: same ? s.oneKg ?? null : left == null ? null : +maxes(kg, reps, left, my).one.toFixed(1)}); $('addDlg').close(); toast(s ? 'Changes saved.' : 'Added to your history.');
+};
+// The three screens. The address keeps the one you are on.
+let view = 'analyze', moved = false;
+function show(v, hash) {
+  view = v; if (hash) { moved = true; if (location.hash && location.hash !== '#analyze') window.history.replaceState(null, '', '#analyze'); } if (v !== 'analyze') pause(); for (const [id, n] of [['vAnalyze', 'analyze'], ['vHistory', 'history'], ['vProgress', 'progress']]) $(id).hidden = n !== v;
+  for (const a of $('nav').children) { if (a.dataset.v === v) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); } drawView(); if (v === 'analyze') { drawBarbell(); if (res?.reps?.length && !$('results').hidden && !busy) { stillKey = ''; render(); } if (raw || setup) paint(); }
+}
+function drawView() { if (view === 'history') showHistory(); else if (view === 'progress') showProgress(); else if (tab === 'details' && !$('results').hidden) details(); }
+function route() { const h = location.hash.slice(1); if (h) moved = true; if (h.startsWith('set-')) return openSet(h.slice(4)); scrollTo(0, 0); show(['history', 'progress'].includes(h) ? h : 'analyze'); }
+addEventListener('hashchange', route);
+start({sets: () => sets, unit: () => S.unit, open: id => { location.hash = 'set-' + id; if (location.hash === '#set-' + id && view !== 'analyze') openSet(id); }, edit, state: () => note, saveCsv: rows => saveFile('lifts.csv', new Blob([rows.map(r => r.join(',')).join('\n')], {type: 'text/csv'})).catch(e => { if (e.name !== 'AbortError' && e.code !== 'declined') toast(e.message || 'The file was not saved.'); })});
+const ready = openStore(gotSets, t => { note.text = t; $('hNote').textContent = t; $('hNote').hidden = !t; }).then(s => {
+  store = s; s.onchange = () => drawView(); note = {...note, loading: false}; $('where').textContent = {account: 'Saved to your account on claude.ai.', browser: 'Saved in this browser only. Clearing its data deletes them.', memory: 'This browser isn’t letting the page save, so lifts are lost when you close it.'}[s.kind];
+  const h = location.hash; if (h.startsWith('#set-')) openSet(h.slice(5)); else if (!h && sets.length && !moved && !busy && isSample) location.hash = 'history'; else drawView();
+}, e => { console.warn(e); note = {loading: false, text: 'Your history can’t be reached right now.'}; $('hNote').textContent = note.text; $('hNote').hidden = false; drawView(); throw e; }); ready.catch(() => {});
 // ---------- saving files ----------
 let dl = null; window.claude?.use?.('downloads').then(d => { dl = d; }).catch(() => {});
 async function saveFile(name, blob) {
@@ -568,38 +666,30 @@ function layout(panel) {
   return {top, k, pw, ph, W: even(W), H: even(H)};
 }
 function compose(ctx, L, src, t) {
-  const on = raw.sample || t >= raw.start - .05 && t <= raw.end + .05; ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#211f2a'; ctx.fillRect(0, 0, L.W, L.H);
+  const on = raw.sample || raw.bare || t >= raw.start - .05 && t <= raw.end + .05; ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#211f2a'; ctx.fillRect(0, 0, L.W, L.H);
   ctx.setTransform(L.k, 0, 0, L.k, 0, L.ph * L.k); ctx.save(); ctx.beginPath(); ctx.rect(0, 0, cv.width, cv.height); ctx.clip(); onto(ctx, () => { backdrop(src); if (on) overlay(t); }); ctx.restore();
   ctx.setTransform(1, 0, 0, 1, 0, 0); if (L.pw) drawPanel(ctx, coach(Math.min(raw.end, Math.max(raw.start, t)), !on), L.top ? 0 : cv.width * L.k, 0, L.top ? L.W : L.W - cv.width * L.k, L.top);
 }
 const exReset = () => { if (exUrl) URL.revokeObjectURL(exUrl); exUrl = made = null; $('exVid').hidden = true; $('exVid').removeAttribute('src'); $('exSave').hidden = $('exProg').hidden = true; $('exOpt').hidden = false; $('exSay').textContent = ''; $('exClose').textContent = 'Close'; };
-$('export').onclick = () => { if (!res?.reps?.length || busy) return; pause(); exReset(); $('exSpan').hidden = isSample; $('exNote').textContent = `Saves what is switched on under the video${isSample ? '. The sample has no sound' : ', with the original sound'}.`; $('dlg').showModal(); };
+$('export').onclick = () => { if (!res?.reps?.length || busy) return; pause(); exReset(); $('exSpan').hidden = isSample || old; $('exNote').textContent = `Saves what is switched on under the video${isSample ? '. The sample has no sound' : raw.bare ? '. The video itself wasn’t kept with this lift, so it shows the tracking alone' : ', with the original sound'}.`; $('dlg').showModal(); };
 $('exSpan').onclick = e => { const v = e.target.dataset.v; if (!v) return; exSpan = v; for (const b of $('exSpan').children) b.setAttribute('aria-pressed', b.dataset.v === v); };
 $('exGo').onclick = async () => {
-  const ac = exporting = new AbortController(), L = layout($('exPanel').checked), whole = isSample || exSpan === 'all'; $('exOpt').hidden = true; $('exProg').hidden = false; $('exProg').value = 0; $('exClose').textContent = 'Stop'; $('exSay').textContent = 'Starting…';
+  const ac = exporting = new AbortController(), L = layout($('exPanel').checked), whole = isSample || old || exSpan === 'all'; $('exOpt').hidden = true; $('exProg').hidden = false; $('exProg').value = 0; $('exClose').textContent = 'Stop'; $('exSay').textContent = 'Starting…';
   try {
     const {makeVideo} = await import('./export.js'); await Promise.all(FONTS.map(f => document.fonts.load(f).catch(() => {}))); const w0 = performance.now();
-    made = await makeVideo({file: isSample ? null : clip, width: L.W, height: L.H, from: whole && !isSample ? null : raw.start, to: raw.end, signal: ac.signal, draw: (c, src, t) => compose(c, L, src, t),
+    made = await makeVideo({file: isSample || raw.bare ? null : clip, width: L.W, height: L.H, from: whole && !isSample && !raw.bare ? null : raw.start, to: raw.end, signal: ac.signal, draw: (c, src, t) => { if (raw.bare) vt = t; compose(c, L, src, t + (raw.bare ? 0 : off0)); },
       onProgress: p => { $('exProg').value = p; const left = (performance.now() - w0) / 1000 * (1 - p) / p; $('exSay').textContent = `Making the video, ${Math.round(p * 100)}%` + (p > .05 ? `, about ${left < 60 ? Math.ceil(left) + ' s' : Math.ceil(left / 60) + ' min'} left. Keep this open.` : ''); }});
     if (ac.signal.aborted) throw Error('stopped');
     exUrl = URL.createObjectURL(made.blob); $('exVid').src = exUrl; $('exVid').hidden = $('exSave').hidden = false; $('exProg').hidden = true;
-    $('exSay').textContent = `Ready, ${(made.blob.size / 1e6).toFixed(1)} MB.` + (made.sound === 'lost' ? ' This browser couldn’t keep the sound. Try Chrome or Safari.' : made.sound === 'none' && !isSample ? ' The original has no sound.' : '');
+    $('exSay').textContent = `Ready, ${(made.blob.size / 1e6).toFixed(1)} MB.` + (made.sound === 'lost' ? ' This browser couldn’t keep the sound. Try Chrome or Safari.' : made.sound === 'none' && !isSample && !raw.bare ? ' The original has no sound.' : '');
   } catch (e) { exReset(); if (!ac.signal.aborted) { console.error(e); $('exSay').textContent = e.message || 'The video could not be made.'; } }
   finally { $('exClose').textContent = 'Close'; exporting = null; }
 };
 $('exSave').onclick = async () => { try { await saveFile(`${S.lift}-${S.load}${S.unit}-tracked.${made.ext}`, made.blob); } catch (e) { if (!['declined'].includes(e.code) && e.name !== 'AbortError') $('exSay').textContent = e.code === 'too_large' ? 'That file is too big to save here. Choose “Just the set”.' : e.message || 'The video was not saved. Try again.'; } };
 $('exClose').onclick = () => { if (exporting) exporting.abort(); else $('dlg').close(); }; $('dlg').oncancel = e => { if (exporting) { e.preventDefault(); exporting.abort(); } }; $('dlg').onclose = exReset;
 
-(async () => {
-  const u = await window.claude?.use?.('user'), db = await window.claude?.use?.('db'); if (!u || !db) return; const id = await u.id(); if (!id) return;
-  const c = db.collection('data/users/' + id), here = sets; let first = true;
-  c.onSnapshot(s => { if (s.metadata?.fromCache && !s.docs.length) return; col = c; sets = sortSets(s.docs.map(d => ({...d.data()})).filter(d => d.lift && d.at));
-    if (first) { first = false; for (const q of here) if (!sets.some(z => z.id === q.id)) c.doc(q.id).set(q).catch(() => {}); try { localStorage.removeItem('lift-log'); } catch {} }
-    recompute(); }, () => {});
-})().catch(() => {});
-
-function showSample() { pause(); guessNo++; setup = null; isSample = true; raw = sampleSet(); rep = 1; pair = null; saved = false; Object.assign(S, {lift: 'squat', unit: 'kg', load: 160, paused: false, count: 1, barW: 20, collars: true, plateMm: 450, slow: 1}); $('myRpe').value = ''; fitCanvas(raw.W, raw.H); showSettings(); mode('results'); recompute(); go(vtOf(res.reps[1].iLow)); }
+function showSample() { flush(); openNo++; cur = null; old = false; off0 = 0; pause(); guessNo++; setup = null; isSample = true; raw = sampleSet(); rep = 1; pair = null; Object.assign(S, {lift: 'squat', unit: 'kg', load: 160, paused: false, count: 1, barW: 20, collars: true, plateMm: 450, slow: 1}); $('myRpe').value = ''; fitCanvas(raw.W, raw.H); showSettings(); mode('results'); recompute(); go(vtOf(res.reps[1].iLow)); }
 $('sampleBtn').onclick = async () => { if (busy) { stopRun = true; await runDone; } showSample(); };
 let wid = 0; const ro = new ResizeObserver(() => { const w = $('results').clientWidth + $('barbell').clientWidth * 2 + pc.clientWidth; if (w !== wid) { wid = w; drawBarbell(); if (res?.reps?.length && !$('results').hidden) { if (tab === 'reps') render(); paint(); } } }); ro.observe(document.body);
 showSample(); Promise.all(FONTS.map(f => document.fonts.load(f))).then(paint, () => {});
-$('setBox').addEventListener('toggle', drawBarbell);
+$('setBox').addEventListener('toggle', drawBarbell); if (location.hash) route();

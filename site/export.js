@@ -3,11 +3,11 @@ import * as MB from './lib/mediabunny.min.mjs';
 
 /* file: the clip, or null for the sample. size: output size. draw(ctx, drawFrame, t) paints one finished frame.
    from/to trim the clip, in its own seconds. Returns {blob, ext, sound: 'kept'|'none'|'lost'}. */
-export async function makeVideo({file, width, height, from, to, draw, onProgress, signal}) {
+export async function makeVideo({file, width, height, from, to, draw, onProgress, signal, quality: q = 'high'}) {
   if (!('VideoEncoder' in window)) throw Error('This browser can’t make videos. Use a current version of Chrome, Edge or Safari.');
   const codec = await MB.getFirstEncodableVideoCodec(['avc', 'hevc', 'vp9', 'vp8'], {width, height});
   if (!codec) throw Error('This browser can’t write a video of this size. Try another browser.');
-  const mp4 = codec === 'avc' || codec === 'hevc', target = new MB.BufferTarget(), quality = new MB.Quality('high');
+  const mp4 = codec === 'avc' || codec === 'hevc', target = new MB.BufferTarget(), quality = new MB.Quality(q);
   const output = new MB.Output({target, format: mp4 ? new MB.Mp4OutputFormat({fastStart: 'in-memory'}) : new MB.WebMOutputFormat()});
   const cv = document.createElement('canvas'); cv.width = width; cv.height = height; const ctx = cv.getContext('2d', {alpha: false});
   const stop = () => signal.aborted && (() => { throw Error('stopped'); })();
