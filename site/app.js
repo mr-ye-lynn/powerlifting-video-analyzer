@@ -9,7 +9,9 @@ import {$, el, sv, fmt, plural, nice, NAME, KG, showTip, hideTip} from './dom.js
 import {pack, unpack, fillBodies} from './pack.js';
 import {openStore} from './store.js';
 import {start, showHistory, showProgress} from './history.js';
-import {agree, bridge, isFlat, isLying, looksAround, looksFor, fits, usual as middle, heading, shiftBy, settleBody} from './bench.js';
+import {bridge, fits, settleBody, shiftBy} from './bench.js';
+import {findBencher, lies, oneEach, onBench, otherEnd, wrongEnd} from './lifter.js';
+import {findPeople, loadFinder} from './finder.js';
 
 const S = {lift: 'squat', unit: 'kg', load: 160, paused: false, count: 1, barW: 20, collars: true, plateMm: 450, slow: 1, fps: 30, model: 'full', steady: true, height: 175, keepVid: false}, DEF = {...S, load: 100};
 const mySet = {}; // what the person last typed, kept apart from the sample's numbers
@@ -299,7 +301,7 @@ async function* framesOf(a, b, fps) {
 }
 // Look through the whole clip for the bar, the lifter and the set. If the answer is clear, go straight on to measuring.
 async function auto() {
-  busy = true; stopRun = false; mode('busy'); $('prog').value = 0; let bodyOk = true;
+  busy = true; stopRun = false; mode('busy'); $('prog').value = 0; let bodyOk = true, unclear = false;
   try {
     say('Looking for the lifter. Meanwhile, set the weight on the bar.');
     try { await getModel(f => { $('prog').value = f * .2; }); await aim('IMAGE', 4); } catch (e) { console.warn(e); bodyOk = false; }
@@ -332,9 +334,16 @@ async function auto() {
       if (!f?.sure) { const h = findLift(s.frames, [...s.bars, ...handBars(s.frames)]); if (h?.sure) { f = h; s.bars.push(...handBars(s.frames)); } }
     }
     scan = s; found = f;
+    // The body model can take a spotter for a bench presser, so another model checks who is lying down with their hands up.
+    if (!picked.lift || S.lift === 'bench') {
+      say('Checking who is lifting. Meanwhile, set the weight on the bar.'); await loadFinder(q => { $('prog').value = q; }); const u = f?.bar?.reps?.length && f.lift === 'bench' ? setSpan(f, D) : {from: 0, to: D}, here = () => !stopRun;
+      const w = await whoBenches(u.from, u.to, here, {force: f?.lift === 'bench' || S.lift === 'bench' && picked.lift, tell: q => { $('prog').value = q / 100; }}); if (stopRun) throw Error('stopped');
+      if (w?.sure && (w.flat || f?.lift === 'bench' || S.lift === 'bench' && picked.lift)) { const firm = await takeBencher(w, false, here); if (stopRun) throw Error('stopped'); found.sure = firm; } else if (f?.lift === 'bench') { found = {...f, sure: false, lifter: null}; unclear = true; }
+    }
   } catch (e) { if (e.message !== 'stopped') console.error(e); }
   busy = false; await useFound(); if (found?.sure && !stopRun) return track();
-  mode('setup'); await atStart(); say(!scan ? 'Stopped. Tap the near plate, then press Analyze.' : found ? 'I’m not certain which plate is yours. Tap the middle of the near plate.' : 'I couldn’t find the bar. Tap the middle of the near plate.');
+  if (unclear) { mode('setup', 'lifter'); await atStart(); return say('I can’t tell who is on the bench. Tap the person lifting. If they’re hidden here, move the slider first.'); }
+  mode('setup'); await atStart(); say(picked.person?.still ? found?.bar ? 'I found you on the bench. If the yellow outline isn’t on the near plate, tap the middle of that plate. Then press Analyze.' : 'I found you on the bench. Now tap the middle of the near plate, then press Analyze.' : !scan ? 'Stopped. Tap the near plate, then press Analyze.' : found ? 'I’m not certain which plate is yours. Tap the middle of the near plate.' : 'I couldn’t find the bar. Tap the middle of the near plate.');
 }
 // Narrow plates, looked for along the line through these people's hands.
 const narrowBars = async (s, tracks, on) => (await followCircles(s.shots, on, (gr, k) => findNarrow(gr, gripsIn(tracks, s.frames[k].t).map(q => ({a: {x: q.a.x / s.k, y: q.a.y / s.k}, b: {x: q.b.x / s.k, y: q.b.y / s.k}, L: q.L / s.k}))))).map(b => toCv(b, s.k));
@@ -390,32 +399,40 @@ cv.addEventListener('pointerup', e => { // a tap on the middle of a plate fits t
 const slab = document.createElement('canvas'), sg = slab.getContext('2d');
 // How far the camera's view had moved by time t.
 const panAt = t => { const F = scan?.frames; if (!F?.length || !F[0].cam) return {x: 0, y: 0}; const k = F.findIndex(f => f.t >= t); if (k < 1) return (k ? F.at(-1) : F[0]).cam; const a = F[k - 1], b = F[k], u = (t - a.t) / (b.t - a.t || 1); return {x: a.cam.x + u * (b.cam.x - a.cam.x), y: a.cam.y + u * (b.cam.y - a.cam.y)}; };
-// Bodies seen through one strip of the picture. draw: puts the whole frame on a canvas, in cv pixels.
-function lookIn(draw, s) {
-  const k = Math.min(1.5, 384 / s.h); slab.width = Math.max(40, Math.round(s.w * k)); slab.height = Math.round(s.h * k); sg.setTransform(k, 0, 0, k, 0, 0); sg.translate(s.w / 2, s.top); sg.rotate(-s.a); sg.translate(-s.x, -s.y); draw(sg);
-  return landmarker.detect(slab).landmarks.map(P => { const lm = P.map(p => ({...s.to(p.x, p.y), v: p.visibility ?? 1})), m = (a, b) => ({x: (lm[a].x + lm[b].x) / 2, y: (lm[a].y + lm[b].y) / 2, v: Math.min(lm[a].v, lm[b].v)}); lm.push(m(11, 12), m(23, 24)); return lm; });
-}
 const plateNear = t => { const P = picked.path || found?.bar && !found.bar.hands && found.bar.ok.map(p => ({t: p.t, x: p.x + found.bar.cam[p.i].x, y: found.bar.cam[p.i].y - p.y})), p = P?.length ? P.reduce((a, q) => Math.abs(q.t - t) < Math.abs(a.t - t) ? q : a) : null; return p && Math.abs(p.t - t) < 2 ? p : setup?.touched && setup.src !== 'hands' ? setup : null; };
-// Who is lying at this place? tap: {t, x, y}. The model must be set up by aim('IMAGE', 2, .15).
-async function findLying(tap, here) {
-  const seen = [], p0 = panAt(tap.t), big = Math.max(cv.width, cv.height), draw = q => q.drawImage(vid, 0, 0, cv.width, cv.height); let n = 0;
-  for (const t of [tap.t, tap.t - .4, tap.t + .4, tap.t + .8].filter(t => t >= 0 && t < vid.duration).slice(0, 3)) {
-    await seek(t); if (!here()) return null; const p = panAt(t), dx = p.x - p0.x, dy = p.y - p0.y; let i = 0;
-    for (const s of looksAround({x: tap.x + dx, y: tap.y + dy}, big, n++)) { seen.push(...lookIn(draw, s).map(lm => shiftBy(lm, -dx, -dy))); if (i++ % 3 === 2) { await rest(); if (!here()) return null; } }
+const whole = () => ({x: 0, y: 0, w: cv.width, h: cv.height}), drawVid = q => q.drawImage(vid, 0, 0, cv.width, cv.height);
+// A square part of the picture around a place.
+const square = (x, y, side) => { const s = Math.min(side, Math.max(cv.width, cv.height)), w = Math.min(s, cv.width), h = Math.min(s, cv.height); return {x: Math.min(cv.width - w, Math.max(0, x - w / 2)), y: Math.min(cv.height - h, Math.max(0, y - h / 2)), w, h}; };
+// Everybody at time t, looked for in each of these parts of the picture.
+async function everyone(t, boxes) { await seek(t); const out = []; for (const b of boxes) { out.push(...await findPeople(drawVid, b, .15, b.turn)); await rest(); } return boxes.length > 1 ? oneEach(out) : out; }
+const bothWays = b => [b, {...b, turn: 1}, {...b, turn: -1}]; // for someone lying down and half hidden
+/* Looks at moments from a to b and works out who is on the bench. Gives what findBencher gives, or null. force: the lift is known
+   to be a bench press, otherwise it stops early when nobody is lying down. near: a tap, {t, x, y, maybe, people}, maybe being the
+   bodies it could mean: the one that is seen there again at other moments counts. plain: whole pictures only. Close-ups find
+   people who are half hidden, but they also make someone bent over a bar look like they're lying under it. */
+async function whoBenches(a, b, here, {force, near, tell = () => {}} = {}) {
+  const N = near ? 6 : 10, F = [], order = near ? [] : [4, 1, 7, 9, 0, 2, 3, 5, 6, 8]; if (near) for (let i = 0; i < N; i++) order.push(i); const long = Math.max(cv.width, cv.height), at = i => a + (i + .5) * (b - a) / N, done = () => { const G = [...F].sort((p, q) => p.t - q.t); return near ? near.maybe.map(lm => findBencher(G, {t: near.t, lm})).filter(Boolean).sort((p, q) => q.flat - p.flat || q.worth - p.worth || q.share - p.share)[0] || null : findBencher(G); };
+  if (near) F.push({t: near.t, people: near.people, cam: panAt(near.t)}); const aim = lm => lm && square((lm[33].x + lm[34].x) / 2, (lm[33].y + lm[34].y) / 2, .6 * long);
+  for (const [n, i] of order.entries()) {
+    if (!here()) return null; const t = at(i), p = panAt(t), q = near && panAt(near.t); F.push({t, i, cam: p, people: await everyone(t, near && !near.plain ? [square(near.x + p.x - q.x, near.y + p.y - q.y, .6 * long)] : [whole()])}); tell(Math.round(100 * (n + 1) / N));
+    if (n === 3 && !force && !F.some(f => f.people.some(lm => lies(lm) && onBench(lm) > .08))) return null;
   }
-  const got = agree(S.lift === 'bench' ? seen : seen.filter(isFlat), tap, plateNear(tap.t)); return got && {...got, t: tap.t, seen, tap};
+  let w = done(); if (near ? near.plain || w?.share > .5 && w.worth > .1 : w?.sure) return w;
+  let n = 0; // Not clear yet. The lifter may be small or half hidden, so look closer where the bar is, or where somebody seemed to be.
+  for (const f of F) { if (!here()) return null; if (near) { if (f.t === near.t) continue; const p = panAt(near.t), b = square(near.x + f.cam.x - p.x, near.y + f.cam.y - p.y, .6 * long); f.people = oneEach([...f.people, ...await everyone(f.t, [whole(), {...b, turn: 1}, {...b, turn: -1}])]); tell(100 * ++n / N); continue; }
+    const bar = plateNear(f.t), p = w && panAt(w.t), q = w && w.worth > .03 ? aim(shiftBy(w.lm, f.cam.x - p.x, f.cam.y - p.y)) : null; f.people = oneEach([...f.people, ...await everyone(f.t, bothWays(bar ? square(bar.x, bar.y, .6 * long) : q || square(cv.width / 2, .65 * cv.height, .6 * long)))]); }
+  return done();
 }
-// The lifter's body at time t among the looks worth taking, or null. want: where it should be.
-function seeLying(draw, want, tries = 3, most = .33, list = []) { let got = null; for (const s of looksFor(want).slice(0, tries)) { list.push(...lookIn(draw, s)); got = fits(list, want, most); if (got?.off < .17) break; } return got?.lm || null; }
-// Watches them through the clip from a to b. Gives {still, track}, or null if they are hardly there.
-async function followLying(got, a, b, here, tell) {
-  const p0 = panAt(got.t), F = scan.frames.filter(f => f.t >= a && f.t <= b), fps = Math.min(scan.fps, 60 / Math.max(1, b - a)), all = [], hits = []; let n = 0; const N = Math.max(1, (b - a) * fps);
-  for await (const s of framesOf(Math.max(0, a), Math.min(vid.duration, b), fps)) { if (!here()) return null; const p = panAt(s.t), dx = p.x - p0.x, dy = p.y - p0.y, list = []; seeLying(q => s.draw(q, cv.width, cv.height), shiftBy(got.lm, dx, dy), 3, .33, list); all.push({t: s.t, list: list.map(lm => shiftBy(lm, -dx, -dy))}); tell(Math.min(99, Math.round(100 * n++ / N))); await rest(); }
-  // Every look at the whole clip gets a vote on where the body is.
-  const core = agree([...got.seen, ...all.flatMap(q => q.list)], got.tap, plateNear(got.t))?.lm || got.lm; for (const q of all) { const h = fits(q.list, core, .33); if (h) hits.push({t: q.t, lm: h.lm}); }
-  if (hits.length < 4) return null; const body = middle(hits.map(h => h.lm), core), still = {lm: body, t: got.t}, track = [];
-  for (const f of F) { const h = hits.reduce((u, q) => Math.abs(q.t - f.t) < Math.abs(u.t - f.t) ? q : u); if (Math.abs(h.t - f.t) > .7) continue; const p = panAt(f.t); track.push({t: f.t, lm: shiftBy(body.map((q, i) => i > 12 && i < 23 ? h.lm[i] : q), p.x - p0.x, p.y - p0.y)}); }
-  return {still, track};
+// The part of the picture around someone on a bench, with room for their arms. wide: 1 when they weren't found in the smaller one.
+const benchBox = (lm, wide) => { const P = [0, 11, 12, 23, 24, 25, 26].map(i => lm[i]), xs = P.map(p => p.x), ys = P.map(p => p.y), L = Math.hypot(lm[33].x - lm[34].x, lm[33].y - lm[34].y, .6 * (lm[11].x - lm[12].x)); return square((Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2 - .4 * L, Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys) + L, 2.4 * L) * [1.25, 1.8][wide]); };
+// Makes the one on the bench the lifter, and looks for the bar over them. Gives whether the bar is clear as well. keep: it's already known.
+async function takeBencher(w, keep, here) {
+  const old = panAt(w.t), still = {lm: w.lm, t: w.t}, far = Math.max(.7, 1.2 * Math.max(0, ...w.seen.slice(1).map((q, i) => q.t - w.seen[i].t))), track = []; if (S.lift !== 'bench') { S.lift = 'bench'; showSettings(); }
+  for (const f of scan.frames) { const h = w.seen.reduce((u, q) => Math.abs(q.t - f.t) < Math.abs(u.t - f.t) ? q : u); if (Math.abs(h.t - f.t) > far) continue; const p = panAt(f.t), q = panAt(h.t); track.push({t: f.t, lm: w.lm.map((m, i) => { const arm = i > 12 && i < 23, z = arm ? h.lm[i] : m, o = arm ? q : old; return {x: z.x + p.x - o.x, y: z.y + p.y - o.y, v: z.v}; })}); }
+  picked.person = {t: w.t, lm: w.lm, marks: [{t: w.t, lm: w.lm}], track, still}; found = withPerson(found); if (keep) return true;
+  const plates = () => findLift(scan.frames, scan.bars.filter(b => !b.hands), picked.person); let f = plates();
+  if (!f?.lifter) { scan.bars.push(...await narrowBars(scan, [track], async () => { await rest(); })); if (!here()) return false; f = plates(); }
+  found = withPerson(f?.lifter ? f : {...found, bar: null, twin: null, sure: false}); const b = found.bar; picked.plate = !!b; return !!b && !!b.reps?.length && !!found.sure && (b.reps.length > 1 || b.c > .92); // one short look at a round shape is not proof that it's their plate
 }
 
 // ---------- picking the lifter ----------
@@ -429,17 +446,23 @@ async function withModel(no, fn, many = 5, sure = .3) {
   try { if (!landmarker) say('Loading the body model…'); await getModel(f => say(`Loading the body model, ${Math.round(f * 100)}%`)); if (no !== crowdNo || !setup) return null; await aim('IMAGE', many, sure); return no !== crowdNo || !setup ? null : await fn(); }
   catch (e) { console.warn(e); if (no === crowdNo && setup) say('The body model didn’t load. Check the connection and try again.', true); return null; } finally { if (!--looking) $('run').disabled = false; }
 }
+// The same for the people model.
+async function withFinder(no, fn) {
+  looking++; $('run').disabled = true; try { await loadFinder(f => say(`Loading the people model, ${Math.round(f * 100)}%`)); return no === crowdNo && setup ? await fn() : null; }
+  catch (e) { console.warn(e); if (no === crowdNo && setup) say('The people model didn’t load. Check the connection and try again.', true); return null; } finally { if (!--looking) $('run').disabled = false; }
+}
 const noteDup = (list, more) => { for (const lm of more) if (!list.some(q => sameBody(q, lm))) list.push(lm); return list; };
 async function showPeople() {
   const no = ++crowdNo, t = momentOf(); crowd = null; early = null; say('Looking for people…'); await seek(t); if (no !== crowdNo || !setup) return; snap.width = cv.width; snap.height = cv.height; snap.getContext('2d').drawImage(vid, 0, 0, cv.width, cv.height); crowd = {t, people: []}; drawSetup(); await rest();
-  await withModel(no, async () => {
+  if (S.lift === 'bench') { const people = await withFinder(no, () => findPeople(q => q.drawImage(snap, 0, 0, cv.width, cv.height), whole())); if (people) { crowd = {t, people}; drawSetup(); say(people.length ? picked.person ? 'Tap someone else if the green box is on the wrong person, then press Analyze.' : 'Tap the person lifting.' : 'Nobody stands out here. Tap the lifter’s chest and I’ll look closer, or move the slider to another moment.'); } }
+  else await withModel(no, async () => {
     wg.drawImage(snap, 0, 0, wc.width, wc.height); const near = scan?.frames.reduce((a, q) => Math.abs(q.t - t) < Math.abs(a.t - t) ? q : a), people = noteDup(bodies(wc, {x: 0, y: 0, w: cv.width, h: cv.height}, true), near && Math.abs(near.t - t) < .07 ? near.people : []), me = lifterAt(t); if (me) noteDup(people, [me]);
     crowd = {t, people}; drawSetup(); const have = picked.person || lifterAt(t); say(people.length ? have ? 'Tap someone else if the green box is on the wrong person, then press Analyze.' : 'Tap the person lifting.' : 'Nobody stands out here. Tap the lifter’s chest and I’ll look closer, or move the slider to another moment.');
   });
   if (no === crowdNo && setup && early) { const [x, y] = early; early = null; await tapLifter(x, y); }
 }
 async function tapLifter(x, y) {
-  if (!crowd) { early = [x, y]; return; } let t = crowd.t; const tip = 20 * cv.width / (cv.clientWidth || cv.width); let hit = bodyAt(crowd.people, x, y, .35, tip);
+  if (!crowd) { early = [x, y]; return; } let there = null; if (scan && (S.lift === 'bench' || !picked.lift && !(found?.sure && found.lift && found.lift !== 'bench'))) { there = await tapBencher(x, y); if (!there || !crowd || !setup) return; } let t = crowd.t; const tip = 20 * cv.width / (cv.clientWidth || cv.width); let hit = bodyAt(crowd.people, x, y, .35, tip);
   if (!hit) { // look closer, in smaller and smaller windows around the tap
     const no = ++crowdNo; say('Looking closer…'); await rest(); const c = document.createElement('canvas'), q = c.getContext('2d'), seen = [];
     const ok = await withModel(no, async () => { for (const f of [.7, .45, .28]) { const d = f * Math.max(cv.width, cv.height), w = Math.min(cv.width, d), h = Math.min(cv.height, d), b = {x: Math.min(cv.width - w, Math.max(0, x - w / 2)), y: Math.min(cv.height - h, Math.max(0, y - h / 2)), w, h}, m = 640 / Math.max(w, h); c.width = Math.round(w * m); c.height = Math.round(h * m); q.setTransform(m, 0, 0, m, -b.x * m, -b.y * m); q.drawImage(snap, 0, 0); noteDup(seen, bodies(c, b, true)); hit = bodyAt(seen, x, y, .35, tip); if (hit) break; await rest(); } return true; });
@@ -448,14 +471,8 @@ async function tapLifter(x, y) {
     // Hidden at this very moment? Use the nearest one where somebody was seen right there.
     if (!hit && scan) for (const f of scan.frames.filter(f => Math.abs(f.t - t) < 1.5).sort((a, b) => Math.abs(a.t - t) - Math.abs(b.t - t))) if (hit = bodyAt(f.people, x, y, .25, tip)) { t = f.t; break; }
   }
-  // Someone on a bench with a spotter over them is easily taken for the spotter, so they are looked for in their own way.
-  let lie = null, doubt = false;
-  if (scan && (S.lift === 'bench' || !picked.lift)) {
-    const no = ++crowdNo; say('Looking closer…'); await rest(); lie = await withModel(no, () => findLying({t: crowd.t, x, y}, () => no === crowdNo && setup), 2, .15); if (no !== crowdNo || !setup) return;
-    doubt = S.lift === 'bench' && !!hit && !isFlat(hit) && !(lie?.votes >= 2); // fine from the foot end of the bench, but it can also be the spotter
-    if (!isLying(lie, hit, S.lift === 'bench', picked.lift)) lie = null;
-  }
-  if (lie) return tapLying(lie);
+  // The body model may answer a tap with somebody else's body. The people model knows who really stands there.
+  const own = hit && there?.find(q => Math.hypot(q[33].x - hit[33].x, q[33].y - hit[33].y) < .4 * torso(hit)); if (own && !bodyAt([own], x, y, .5, tip)) hit = null;
   if (!hit) { drawSetup(); return say('I can’t make out a body there. Move the slider to a moment where more of the lifter shows, then tap their chest.', true); }
   // Keep the bar when the user set it, or when it's already this person's.
   const keep = !scan || picked.mine || !!found?.bar && (found.sure || picked.plate) && !!sameBody(lifterAt(t), hit);
@@ -463,24 +480,27 @@ async function tapLifter(x, y) {
   // If the one tapped now looks less like the earlier tap than whoever was being followed does, this is a change of mind: start over.
   const then = found?.lifter?.length ? found.lifter.reduce((a, q) => Math.abs(q.t - t) < Math.abs(a.t - t) ? q : a).lm.look : null, mark = {t, lm: hit}, marks = [...(picked.person?.marks || []).filter(m => Math.abs(m.t - t) > .5 && (sameBody(lifterAt(t), hit) || unlike(m.lm.look, hit.look) < unlike(m.lm.look, then) - .03)), mark];
   picked.person = {t, lm: hit, marks, track: scan ? followPerson(scan.frames, {marks}) : [mark]}; found = withPerson(found); if (!keep) { picked.plate = false; setup.src = 'plate'; setup.twin = null; found = {...found, bar: null, twin: null, sure: false}; } drawSetup(); await settle(keep);
-  if (doubt && setup && picked.person?.lm === hit) say($('status').textContent + ' Check that the green box is on you and not on a spotter. If it isn’t, move the slider to another moment when you’re lying down and tap the middle of your chest.');
 }
-// The tap was on someone lying on a bench: follow them as such, and find the bar over them.
-async function tapLying(lie) {
-  const no = ++crowdNo, here = () => no === crowdNo && setup, keep = picked.mine || !!found?.bar && !found.bar.hands && (found.sure || picked.plate); if (S.lift !== 'bench') { S.lift = 'bench'; showSettings(); }
-  const a = picked.trim ? tOf('t0') - 1 : 0, b = picked.trim ? tOf('t1') + 1 : vid.duration, set = (lm, more) => { picked.person = {t: lie.t, lm, marks: [{t: lie.t, lm}], track: [{t: lie.t, lm}], still: {lm, t: lie.t}, ...more}; found = withPerson(found); drawSetup(); };
-  crowd = {t: lie.t, people: []}; await seek(lie.t); if (!here()) return; set(lie.lm); const watch = () => withModel(no, () => followLying(lie, a, b, here, q => say(`Got them, lying on the bench. Following them through the clip, ${q}%`)), 2, .15);
-  let w = await watch(); if (!here()) return; if (!w) { picked.person = null; found = {...found, lifter: null}; drawSetup(); return say('I lose them too quickly there. Move the slider to a moment when they are lying on the bench with the bar, then tap their chest.', true); } set(lie.lm, w);
-  let bar = keep; if (!keep) { say('Got them. Finding their bar…'); await rest(); let f = findLift(scan.frames, scan.bars.filter(b => !b.hands), picked.person); if (!f?.lifter) { scan.bars.push(...await narrowBars(scan, [picked.person.track], async q => { say(`Got them. Finding their bar, ${Math.round(q * 100)}%`); await rest(); })); if (!here()) return; f = findLift(scan.frames, scan.bars.filter(b => !b.hands), picked.person); } if (f?.lifter) { bar = picked.plate = true; found = withPerson(f); await useFound(); if (!here()) return; } else { picked.plate = false; found = {...found, bar: null, twin: null, sure: false}; } }
-  // With the bar known it is clear which end the head is.
-  const plate = plateNear(lie.t), turn = plate && agree(lie.seen, lie.tap, plate); if (turn && turn.votes > 1 && Math.abs(((heading(turn.lm) - heading(lie.lm)) % 360 + 540) % 360 - 180) > 110) { lie.lm = turn.lm; w = await watch(); if (!here()) return; if (w) set(lie.lm, w); }
-  const f = found?.bar, firm = keep || bar && f.reps?.length && found.sure && (f.reps.length > 1 || f.c > .92);
-  if (!firm) { // one short look at a round shape is not proof that it is their plate, so show it and ask
-    tapOn = 'plate'; cv.classList.add('setup'); for (const b of $('tapSeg').children) b.setAttribute('aria-pressed', b.dataset.v === tapOn); tapUi(); await seek(tOf('t0')); if (!setup) return; setup.ready = true; drawSetup();
-    return say(bar ? 'Got them, lying on the bench. Now the bar: if the yellow outline isn’t on the near plate, tap the middle of that plate. Then press Analyze.' : 'Got them, lying on the bench. Now tap the middle of the near plate, then press Analyze.');
+/* A tap when the lift is, or may be, a bench press. Gives null when that settles it, or the person has moved on, and everybody in
+   the picture when it isn't a bench press after all. Nobody else is ever followed in place of someone who can't be made out. */
+async function tapBencher(x, y) {
+  const no = ++crowdNo, t = crowd.t, here = () => no === crowdNo && setup, bench = S.lift === 'bench', long = Math.max(cv.width, cv.height), tip = 20 * cv.width / (cv.clientWidth || cv.width); say('Looking closer…');
+  const got = await withFinder(no, async () => {
+    const people = await everyone(t, bench ? [whole(), ...bothWays(square(x, y, .6 * long)), ...bothWays(square(x, y, .35 * long))] : [whole()]); if (!here()) return null;
+    const hits = people.filter(lm => bodyAt([lm], x, y, .5, tip)).sort((p, q) => onBench(q) - onBench(p) || q.sure - p.sure), maybe = bench ? hits.slice(0, 6) : hits.filter(q => onBench(q) > .05 && lies(q)); if (!maybe.length) return {people}; const a = picked.trim ? tOf('t0') - .5 : Math.max(0, t - 6), b = picked.trim ? tOf('t1') + .5 : Math.min(vid.duration, t + 6);
+    return {people, w: await whoBenches(Math.max(0, a), Math.min(vid.duration, b), here, {near: {t, x, y, maybe, people, plain: !bench}, tell: q => say(`Looking closer at them, ${Math.min(99, Math.round(q))}%`)})};
+  });
+  if (!here() || !got) return null; const {people, w} = got; if (!bench && !(w && w.flat && w.worth > .08 && w.up > -.45)) return people; // someone bent over a bar on the floor looks flat too, but with their hands low
+  const back = async s => { await seek(t); if (!here()) return null; crowd = {t, people: people.filter(lm => lm.sure > .4 || lies(lm) && onBench(lm) > .15)}; drawSetup(); say(s, true); return null; };
+  if (!w || w.seen.length < 2) return back('I can’t make out the lifter there. Move the slider to a moment when more of them shows, then tap their chest or arm. Or just press Analyze: bar path, speed and RPE work without the body.');
+  if (w.worth < .05 && !(w.flat && w.share > .3)) return back('That looks like someone standing by, not the person on the bench. Tap the one lying down with the bar.');
+  const keep = picked.mine || !!found?.bar && !found.bar.hands && (found.sure || picked.plate); say('Got them, on the bench. Finding their bar…'); const firm = await takeBencher(w, keep, here); if (!here()) return null;
+  crowd = {t, people: []}; if (found.bar && !keep) { await useFound(); if (!here()) return null; }
+  if (!firm) {
+    tapOn = 'plate'; cv.classList.add('setup'); for (const b of $('tapSeg').children) b.setAttribute('aria-pressed', b.dataset.v === tapOn); tapUi(); await seek(tOf('t0')); if (!setup) return null; setup.ready = true; drawSetup();
+    say(found.bar ? 'Got them, on the bench. Now the bar: if the yellow outline isn’t on the near plate, tap the middle of that plate. Then press Analyze.' : 'Got them, on the bench. Now tap the middle of the near plate, then press Analyze.'); return null;
   }
-  if (tapOn === 'lifter') { await seek(crowd.t); if (here()) drawSetup(); } if (!here()) return;
-  say(`Got them${found.bar?.reps?.length ? `, bench press, ${plural(setSpan({...found, lift: 'bench'}, vid.duration).reps, 'rep')}` : ''}. Press Analyze.`);
+  await seek(t); if (!here()) return null; if (tapOn === 'lifter') drawSetup(); say(`Got them${found.bar?.reps?.length ? `, bench press, ${plural(setSpan({...found, lift: 'bench'}, vid.duration).reps, 'rep')}` : ''}. Press Analyze.`); return null;
 }
 /* After a tap: watch that person closely through the clip, then work out which bar they hold.
    keep: the bar is already settled. */
@@ -527,12 +547,16 @@ const handsOf = lm => { const q = lm ? [15, 16].map(j => lm[j]).filter(p => p.v 
 async function track(all) {
   clearTimeout(tmr); guessNo++; const s = lastSetup = {...setup}, a = tOf('t0'), b = tOf('t1'), k = cv.width / wc.width; stopRun = false; busy = true; setup = null; res = null; mode('busy'); $('prog').value = 0;
   const job = {W: cv.width, H: cv.height, plateR: s.twin ? (s.r + s.twin.r) / 2 : s.r, k: s.src === 'hands' ? 1 : s.k, by: s.src === 'hands' ? 'height' : 'plate', frames: [], start: a, end: b}, back = () => { raw = null; busy = false; setup = s; mode('setup'); };
+  if (S.lift !== 'bench' && picked.person?.still) picked.person = null; // found as a bencher, but the lift was changed
   let bodyOk = true, unsure = false; // unsure: nobody was tapped and it isn't clear who the lifter is
   try {
     say('Loading the body model…'); 
     try { await getModel(f => { $('prog').value = f; say(`Loading the body model, ${Math.round(f * 100)}%`); }); } catch (e) { console.warn(e); bodyOk = false; if (s.src === 'hands') throw Error('The body model didn’t load, and following the hands needs it. Check the connection, or choose Near plate.'); }
-    // On a bench the body model likes a spotter better than the lifter. With nobody tapped, a body is only shown if it lies down and nobody else is near.
-    if (S.lift === 'bench' && !picked.person && s.src !== 'hands' && !(found?.lifter?.length && isFlat(expect(found.lifter, (a + b) / 2)) && !hasCompany(scan?.frames || [], found.lifter, a - .5, b + .5))) { bodyOk = false; unsure = true; }
+    // On a bench press only someone the people model found lying there is followed. With nobody like that, no body is shown.
+    if (S.lift === 'bench' && !picked.person?.still) {
+      say('Checking who is on the bench…'); await loadFinder(f => { $('prog').value = f; }); const w = await whoBenches(a, b, () => !stopRun, {force: true, tell: q => { $('prog').value = q / 100; }});
+      if (stopRun) { back(); await atStart(); say('Stopped.'); return; } if (w?.sure && scan) await takeBencher(w, true, () => !stopRun); else { bodyOk = false; unsure = true; if (s.src === 'hands') throw Error('I can’t tell who is on the bench. Choose Lifter and tap them, or choose Near plate.'); }
+    }
     const lifter = found?.lifter, mine = picked.person, rc = document.createElement('canvas'), rg = rc.getContext('2d'); let R, rs; const look = q => { R = q; rs = Math.min(mine ? 2 : 1, 720 / Math.max(R.w, R.h)); rc.width = Math.round(R.w * rs); rc.height = Math.round(R.h * rs); }; const R0 = region(a, b, s); look(R0);
     // Someone tapped, or with others close by: everyone is looked for in every frame and told apart afterwards. A lone lifter is followed more simply.
     const home = lifter?.length ? usual(lifter) : 1, at = t => lifter?.some(q => Math.abs(q.t - t) < .8) ? expect(lifter, t) : null;
@@ -551,7 +575,7 @@ async function track(all) {
     }
     look(R0);
     const mylook = crew ? typical([...(mine?.marks || []).map(m => m.lm.look), ...lifter.map(q => q.lm.look)]) : null, seen = [], eye = crew ? new CameraTracker() : null;
-    let people = !mine && found?.others?.length ? 3 : 1, lostFor = 0; if (bodyOk) await (flat ? aim('IMAGE', 2, .15) : crew ? aim('IMAGE', 5, .15) : aim('VIDEO', people, mine ? .3 : .5));
+    let people = !mine && found?.others?.length ? 3 : 1, lostFor = 0; if (flat) await loadFinder(); else if (bodyOk) await (crew ? aim('IMAGE', 5, .15) : aim('VIDEO', people, mine ? .3 : .5));
     raw = job; await seek(a); let tr = null, tr2 = null, off = [0, 0], cam = S.steady ? new CameraTracker() : null, last = -1, body = mine ? {t: mine.t, lm: mine.lm} : null; const N = Math.max(1, Math.floor((b - a) * S.fps)), w0 = performance.now();
     let i = -1, pan = null, vain = 0; const there = (A, me) => A.some(q => Math.hypot(q[33].x - me[33].x, q[33].y - me[33].y) < .3 * home && Math.hypot(q[0].x - me[0].x, q[0].y - me[0].y) < .35 * home);
     for await (const shot of framesOf(a, b, S.fps)) {
@@ -569,7 +593,7 @@ async function track(all) {
       }
       if (eye) { const c = eye.step(gr); pan = {x: c.x * k, y: c.y * k}; }
       if (cam) { const q = f.bar || {x: s.x, y: s.y}, c = cam.step(gr, {x: s.twin ? tr.x : q.x / k, y: s.twin ? tr.y : q.y / k, r: s.r / k}); f.cam = {x: c.x * k, y: c.y * k}; }
-      if (flat) { if (i % Math.max(1, Math.round(S.fps / 10)) === 0) { const p = panAt(t), q = panAt(flat.t), lm = seeLying(c => shot.draw(c, cv.width, cv.height), shiftBy(flat.lm, p.x - q.x, p.y - q.y), vain < 5 ? 3 : 1); vain = lm ? 0 : vain + 1; if (lm) { f.lm = lm; lain.push({t, x: p.x, y: p.y, lm, bar: s.src !== 'hands' && f.bar?.c > .6 ? f.bar : null, f}); } } }
+      if (flat) { if (i % Math.max(1, Math.round(S.fps / 5)) === 0) { const p = panAt(t), q = panAt(flat.t), want = shiftBy(flat.lm, p.x - q.x, p.y - q.y), look = async (wide, turn) => fits(await findPeople(c => shot.draw(c, cv.width, cv.height), wide < 2 ? benchBox(want, wide) : whole(), .1, turn), want, .45)?.lm, lm = await look(0) || (vain < 4 || vain % 4 === 0) && (await look(0, want[33].x < want[34].x ? 1 : -1) || await look(1) || await look(2)) || null; vain = lm ? 0 : vain + 1; if (lm) { f.lm = lm; lain.push({t, x: p.x, y: p.y, lm, bar: s.src !== 'hands' && f.bar?.c > .6 ? f.bar : null, f}); } } }
       else if (bodyOk && (i % Math.max(1, Math.round(S.fps / (crew ? 10 : 15))) === 0 || s.src === 'hands' && !crew)) {
         // Whoever was tapped is followed by where they are, wherever the bar is. Otherwise being near the bar counts too.
         const gone = body ? Math.abs(t - body.t) : 9, plan = lifter && (!(mine || crew) || lifter.some(q => Math.abs(q.t - t) < .8)) ? expect(lifter, t) : null;
@@ -585,7 +609,8 @@ async function track(all) {
       if (i % 3 === 0) { vt = t; shot.draw(g, cv.width, cv.height); overlay(t); if (f.bar) { g.strokeStyle = f.bar.c ? '#ffd23e' : '#ff5f69'; g.lineWidth = 3; g.beginPath(); for (const e of f.ends || [{...f.bar, r: s.src === 'hands' ? 14 : s.r, k: s.src === 'hands' || s.twin ? 1 : s.k}]) { g.moveTo(e.x + e.r * e.k, e.y); g.ellipse(e.x, e.y, e.r * e.k, e.r, 0, 0, 7); } g.stroke(); }
         $('prog').value = i / N; const left = (performance.now() - w0) / (i + 1) * (N - i) / 1000; say(i < 15 ? 'Tracking the bar and body…' : `Tracking the bar and body, about ${left < 60 ? Math.ceil(left) + ' s' : Math.ceil(left / 60) + ' min'} left. Keep this tab open.`); await new Promise(r => setTimeout(r)); }
     }
-    await seek(last); if (flat) { const clean = settleBody(lain), gaps = new Map(job.frames.filter(f => !f.lm).map(f => [f.vt, f])); clean.forEach((q, n) => { lain[n].f.lm = q.lm; }); for (const q of bridge(clean.map((q, n) => ({...q, x: lain[n].x, y: lain[n].y})), [...gaps.keys()].map(t => ({t, ...panAt(t)})))) gaps.get(q.t).lm = q.lm; }
+    await seek(last); if (flat) { const V = picked.mine || found?.sure ? lain.filter(q => q.bar) : []; if (V.length > 4 && 2 * V.filter(q => wrongEnd(q.lm, q.bar)).length > V.length) for (const q of lain) q.lm = otherEnd(q.lm);
+      const clean = settleBody(lain), gaps = new Map(job.frames.filter(f => !f.lm).map(f => [f.vt, f])); clean.forEach((q, n) => { lain[n].f.lm = q.lm; }); for (const q of bridge(clean.map((q, n) => ({...q, x: lain[n].x, y: lain[n].y})), [...gaps.keys()].map(t => ({t, ...panAt(t)})))) gaps.get(q.t).lm = q.lm; }
     if (crew && seen.length) { // the whole set is known now: settle who is who
       say('Telling the lifter from the people around them…'); await rest(); const inSet = lifter.filter(m => m.t > seen[0].t - .2 && m.t < last + .2), L = (inSet.length ? inSet : [...lifter]).sort((p, q) => unlike(p.lm.look, mylook) - unlike(q.lm.look, mylook));
       // The tap may be outside the set. The quick scan links that moment to the set.
